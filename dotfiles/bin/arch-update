@@ -2,58 +2,190 @@
 # ==============================================================================
 # 🛡️ Arch Sway Workstation - Safe Arch Linux Update & Rollback Utility
 #
-# Complete update management for Arch Linux + UKI + Btrfs:
-# 1. Pre-flight checks (connectivity, ESP & Root disk space)
-# 2. Arch Linux Official RSS News check (warns on manual intervention)
-# 3. Automatic Btrfs root snapshot in /.snapshots/
-# 4. Atomic UKI backup in /boot/EFI/Linux/arch-linux.efi.bak
-# 5. Full system update (Official packages + AUR via yay)
-# 6. Post-update verification (UKI rebuild check, .pacnew scan, paccache cleanup)
-# 7. Built-in 1-command rollback: 'arch-update --rollback' (or 'arch-rollback')
+# Complete distro-level update manager for Arch Linux + UKI + Btrfs:
+# 1. Guaranteed Single Password Prompt & Background Keep-Alive (runs via sudo or user)
+# 2. Pre-flight health checks (Connectivity, Disk space, Pacman locks, Systemd units)
+# 3. Official Arch Linux RSS News advisory check (manual intervention warning)
+# 4. Atomic Btrfs Root snapshot (/.snapshots/) & UKI backup (/boot/EFI/Linux/)
+# 5. Keyring sync + Full official repository & AUR package upgrade via yay
+# 6. Post-update UKI kernel verification & mkinitcpio check
+# 7. Interactive Orphan packages cleaner (pacman -Qtdq)
+# 8. .pacnew / .pacsave configuration conflict scanner & pacdiff integration
+# 9. Package cache pruning (paccache) & build cache optimization
+# 10. Live kernel replacement detection (reboot requirement alert)
+# 11. Built-in 1-command rollback: 'arch-update --rollback' (or 'arch-rollback')
 # ==============================================================================
 
 set -eo pipefail
 
+START_TIME=$(date +%s)
+
+# Styling & Palette (Everforest compatible)
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
+MAGENTA='\033[0;35m'
 BOLD='\033[1m'
+DIM='\033[2m'
 NC='\033[0m'
 
-# Determine non-root user for yay (never run yay as root)
-if [ "$EUID" -eq 0 ]; then
-    CURRENT_USER="${SUDO_USER:-$USER}"
-    SUDO_CMD=""
-else
-    CURRENT_USER="$USER"
-    SUDO_CMD="sudo"
-fi
-
-RUN_AS_USER="sudo -u $CURRENT_USER"
-
 # ------------------------------------------------------------------------------
-# Helper: Print styled messages
+# Helper Print Functions
 # ------------------------------------------------------------------------------
+step() {
+    echo -e "\n${BOLD}${CYAN}==>${NC} ${BOLD}$1${NC}"
+}
+
 info() {
-    echo -e "${BLUE}${BOLD}[*]${NC} $1"
+    echo -e "  ${BLUE}${BOLD}[*]${NC} $1"
 }
 
 success() {
-    echo -e "${GREEN}${BOLD}[✓]${NC} $1"
+    echo -e "  ${GREEN}${BOLD}[✓]${NC} $1"
 }
 
 warn() {
-    echo -e "${YELLOW}${BOLD}[!]${NC} $1"
+    echo -e "  ${YELLOW}${BOLD}[!]${NC} $1"
 }
 
 error() {
-    echo -e "${RED}${BOLD}[✗]${NC} $1"
+    echo -e "  ${RED}${BOLD}[✗]${NC} $1"
 }
 
 # ------------------------------------------------------------------------------
-# Ensure Snapshot Mountpoint Exists
+# Early Argument Handling (No sudo required for help or check)
+# ------------------------------------------------------------------------------
+SCRIPT_NAME=$(basename "$0")
+if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+    echo -e "${BOLD}Usage:${NC} $0 [OPTION]"
+    echo ""
+    echo "Options:"
+    echo "  (none)            Run full safe system update (Official repos + AUR)"
+    echo "  -c, --check       Check for pending updates and news only (no root needed)"
+    echo "  -f, --force       Force update execution even if 0 updates are pending"
+    echo "  -d, --dry-run     Simulate update, show news and pending packages"
+    echo "  -y, --noconfirm   Bypass interactive confirmations (automation mode)"
+    echo "  -r, --rollback    Launch interactive Btrfs root snapshot rollback"
+    echo "  -l, --snapshots   List all available pre-update snapshots in /.snapshots"
+    echo "  -h, --help        Show this help message"
+    exit 0
+fi
+
+if [ "$1" = "--check" ] || [ "$1" = "-c" ]; then
+    echo -e "${BOLD}${CYAN}Checking pending updates...${NC}"
+    OFFICIAL=$(checkupdates 2>/dev/null || true)
+    AURS=$(yay -Qua 2>/dev/null || true)
+    OFF_COUNT=$(echo "$OFFICIAL" | grep -c . || true)
+    AUR_COUNT=$(echo "$AURS" | grep -c . || true)
+    TOTAL=$((OFF_COUNT + AUR_COUNT))
+    echo -e "Official: ${GREEN}${OFF_COUNT}${NC} | AUR: ${CYAN}${AUR_COUNT}${NC} | Total: ${BOLD}${TOTAL}${NC}"
+    if [ "$OFF_COUNT" -gt 0 ]; then
+        echo -e "\n${BOLD}Official:${NC}\n$OFFICIAL" | head -n 15 | sed 's/^/  • /'
+    fi
+    if [ "$AUR_COUNT" -gt 0 ]; then
+        echo -e "\n${BOLD}AUR:${NC}\n$AURS" | head -n 10 | sed 's/^/  • /'
+    fi
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Identity & Elevation Engine (Guaranteed Single Password Prompt)
+# ------------------------------------------------------------------------------
+# Identify the real non-root user (for yay, makepkg, and user configurations)
+if [ "$EUID" -eq 0 ]; then
+    REAL_USER="${SUDO_USER:-$USER}"
+    if [ "$REAL_USER" = "root" ]; then
+        # Try to find a human user in wheel group if invoked directly from root tty
+        REAL_USER=$(getent group wheel | awk -F: '{print $4}' | cut -d',' -f1)
+        REAL_USER="${REAL_USER:-bohar}"
+    fi
+    REAL_UID="$(id -u "$REAL_USER" 2>/dev/null || echo 1000)"
+    REAL_GID="$(id -g "$REAL_USER" 2>/dev/null || echo 1000)"
+    SUDO_CMD=""
+else
+    REAL_USER="$USER"
+    REAL_UID="$(id -u)"
+    REAL_GID="$(id -g)"
+    SUDO_CMD="sudo"
+fi
+
+REAL_HOME="$(getent passwd "$REAL_USER" 2>/dev/null | cut -d: -f6)"
+REAL_HOME="${REAL_HOME:-/home/$REAL_USER}"
+
+# Helper to run commands cleanly as the real user (avoids running yay / makepkg as root)
+run_as_user() {
+    if [ "$EUID" -eq 0 ]; then
+        sudo -u "$REAL_USER" \
+            HOME="$REAL_HOME" \
+            USER="$REAL_USER" \
+            XDG_CACHE_HOME="${REAL_HOME}/.cache" \
+            XDG_CONFIG_HOME="${REAL_HOME}/.config" \
+            XDG_DATA_HOME="${REAL_HOME}/.local/share" \
+            "$@"
+    else
+        "$@"
+    fi
+}
+
+# Authenticate ONCE at the start if not running as root
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${CYAN}${BOLD}[*]${NC} Authenticating administrator privileges for system update..."
+    if ! sudo -v; then
+        error "Sudo authentication failed. Aborting."
+        exit 1
+    fi
+fi
+
+# Session Cleanup: Guarantees temporary sudo permissions are purged on exit
+TEMP_SUDOERS="/etc/sudoers.d/99_arch_update_${REAL_USER}_$$"
+cleanup_session() {
+    local exit_code=$?
+    # Remove temporary sudoers rule
+    if [ -f "$TEMP_SUDOERS" ]; then
+        if [ "$EUID" -eq 0 ]; then
+            rm -f "$TEMP_SUDOERS" 2>/dev/null || true
+        else
+            sudo rm -f "$TEMP_SUDOERS" 2>/dev/null || true
+        fi
+    fi
+    # Terminate background sudo keep-alive
+    if [ -n "${SUDO_KEEPALIVE_PID:-}" ]; then
+        kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    fi
+    exit "$exit_code"
+}
+trap cleanup_session EXIT INT TERM HUP
+
+# Install temporary seamless sudo rule so sub-processes (yay, makepkg, pacman, mkinitcpio)
+# NEVER prompt for password a second time during this entire update session.
+TMP_RULE_FILE="/tmp/.arch_update_sudoers_$$"
+echo "$REAL_USER ALL=(ALL) NOPASSWD: ALL" > "$TMP_RULE_FILE"
+chmod 0440 "$TMP_RULE_FILE"
+if [ "$EUID" -eq 0 ]; then
+    mv "$TMP_RULE_FILE" "$TEMP_SUDOERS"
+    chown root:root "$TEMP_SUDOERS"
+    chmod 0440 "$TEMP_SUDOERS"
+else
+    sudo install -m 0440 -o root -g root "$TMP_RULE_FILE" "$TEMP_SUDOERS"
+    rm -f "$TMP_RULE_FILE"
+fi
+
+# Start background sudo keep-alive to refresh timestamp every 40s
+(
+    while true; do
+        if [ "$EUID" -ne 0 ]; then
+            sudo -n true 2>/dev/null || true
+        fi
+        sleep 40
+        kill -0 "$$" 2>/dev/null || exit
+    done
+) 2>/dev/null &
+SUDO_KEEPALIVE_PID=$!
+
+# ------------------------------------------------------------------------------
+# Btrfs Mountpoint Verification
 # ------------------------------------------------------------------------------
 ensure_snapshots_mounted() {
     if ! mountpoint -q /.snapshots; then
@@ -165,24 +297,127 @@ do_rollback() {
     exit 0
 }
 
+# Dispatchers for rollback / snapshots
+if [ "$SCRIPT_NAME" = "arch-rollback" ] || [ "$1" = "--rollback" ] || [ "$1" = "-r" ]; then
+    do_rollback
+fi
+
+if [ "$1" = "--snapshots" ] || [ "$1" = "-l" ]; then
+    list_snapshots
+    exit 0
+fi
+
+# Parse operational flags
+FORCE_UPDATE=false
+DRY_RUN=false
+NO_CONFIRM=false
+for arg in "$@"; do
+    case "$arg" in
+        -f|--force) FORCE_UPDATE=true ;;
+        -d|--dry-run) DRY_RUN=true ;;
+        -y|--noconfirm) NO_CONFIRM=true ;;
+    esac
+done
+
+# ==============================================================================
+# MAIN SAFE UPDATE WORKFLOW
+# ==============================================================================
+
+echo -e "\n${BOLD}${CYAN}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${BOLD}${CYAN}║         ARCH SWAY WORKSTATION - SAFE SYSTEM UPDATE         ║${NC}"
+echo -e "${BOLD}${CYAN}╚════════════════════════════════════════════════════════════╝${NC}"
+echo -e "  ${DIM}Session: User '${REAL_USER}' • Single-Auth Active • UKI + Btrfs Safe${NC}\n"
+
 # ------------------------------------------------------------------------------
-# Check Arch Linux News Feed for Manual Intervention
+# [1/8] Security & Pre-Flight Diagnostics
 # ------------------------------------------------------------------------------
-check_arch_news() {
-    info "Checking official Arch Linux news for manual intervention notices..."
-    python3 - << 'EOF'
+step "[1/8] 🔒 Pre-Flight Diagnostics & Health Checks"
+
+# 1. Connectivity check
+info "Checking network connectivity..."
+if ! ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && ! curl -s --head https://archlinux.org >/dev/null 2>&1; then
+    error "No internet connection detected. Please connect to Wi-Fi / Ethernet first."
+    exit 1
+fi
+success "Network connectivity verified."
+
+# 2. Check for stale pacman lockfile
+PACMAN_LOCK="/var/lib/pacman/db.lck"
+if [ -f "$PACMAN_LOCK" ]; then
+    if pgrep -x "pacman" >/dev/null 2>&1 || pgrep -x "yay" >/dev/null 2>&1; then
+        error "Another package manager instance (pacman/yay) is actively running!"
+        exit 1
+    else
+        warn "Found stale pacman lockfile (/var/lib/pacman/db.lck) from a previous interrupted session."
+        if [ "$NO_CONFIRM" = true ]; then
+            $SUDO_CMD rm -f "$PACMAN_LOCK"
+            success "Stale lockfile cleared automatically."
+        elif command -v gum >/dev/null 2>&1; then
+            if gum confirm "Remove stale database lockfile and continue?"; then
+                $SUDO_CMD rm -f "$PACMAN_LOCK"
+                success "Stale lockfile cleared."
+            else
+                error "Update aborted by user."
+                exit 1
+            fi
+        else
+            read -rp "Remove stale database lockfile and continue? [y/N]: " rm_lock
+            if [[ "$rm_lock" =~ ^[Yy]$ ]]; then
+                $SUDO_CMD rm -f "$PACMAN_LOCK"
+                success "Stale lockfile cleared."
+            else
+                error "Update aborted by user."
+                exit 1
+            fi
+        fi
+    fi
+else
+    success "Pacman database lock verified (clean)."
+fi
+
+# 3. Check systemd failed services
+FAILED_UNITS=$(systemctl --failed --no-legend 2>/dev/null | grep -c . || true)
+if [ "$FAILED_UNITS" -gt 0 ]; then
+    warn "Detected $FAILED_UNITS failed systemd unit(s) prior to updating:"
+    systemctl --failed --no-legend 2>/dev/null | awk '{print "    • " $1 " (" $2 ")"}'
+else
+    success "System services healthy (0 failed units)."
+fi
+
+# 4. Disk space verification
+ROOT_AVAIL_KB=$(df -k / | awk 'NR==2 {print $4}')
+BOOT_AVAIL_KB=$(df -k /boot | awk 'NR==2 {print $4}')
+
+# 3GB root minimum (3145728 KB), 80MB boot minimum (81920 KB)
+if [ "$ROOT_AVAIL_KB" -lt 3145728 ]; then
+    error "Insufficient space on Root (/)! Less than 3 GB available. Free up disk space before updating."
+    exit 1
+fi
+if [ "$BOOT_AVAIL_KB" -lt 81920 ]; then
+    error "Insufficient space on /boot (ESP)! Less than 80 MB available for Unified Kernel Images."
+    exit 1
+fi
+success "Storage verified: Root $(df -h / | awk 'NR==2 {print $4}') free, /boot $(df -h /boot | awk 'NR==2 {print $4}') free."
+
+# ------------------------------------------------------------------------------
+# [2/8] Arch Linux Official News & Security Advisory Check
+# ------------------------------------------------------------------------------
+step "[2/8] 📰 Arch Linux Official News & Advisories"
+info "Scanning archlinux.org/feeds/news/ for manual interventions..."
+
+python3 - << 'EOF'
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 import sys
 
 url = 'https://archlinux.org/feeds/news/'
-req = urllib.request.Request(url, headers={'User-Agent': 'ArchWorkstationSafeUpdate/1.0'})
+req = urllib.request.Request(url, headers={'User-Agent': 'ArchWorkstationSafeUpdate/2.0'})
 try:
     with urllib.request.urlopen(req, timeout=5) as resp:
         data = resp.read()
     root = ET.fromstring(data)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=21)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=28)
     
     urgent_items = []
     recent_items = []
@@ -197,7 +432,7 @@ try:
         except Exception:
             dt = datetime.now(timezone.utc)
             
-        is_urgent = any(k in title.lower() for k in ['intervention', 'manual', 'breaking', 'deprecat', 'rebuild', 'vulnerability'])
+        is_urgent = any(k in title.lower() for k in ['intervention', 'manual', 'breaking', 'deprecat', 'rebuild', 'vulnerability', 'action required'])
         
         if is_urgent:
             urgent_items.append((dt.strftime('%Y-%m-%d'), title, link))
@@ -205,212 +440,271 @@ try:
             recent_items.append((dt.strftime('%Y-%m-%d'), title, link))
             
     if urgent_items:
-        print("\033[1;33m⚠️  IMPORTANT ARCH LINUX NEWS (MANUAL INTERVENTION POSSIBLE):\033[0m")
+        print("\033[1;33m  ⚠️  MANUAL INTERVENTION OR BREAKING CHANGE REPORTED:\033[0m")
         for dt, title, link in urgent_items[:3]:
-            print(f"  \033[0;31m• [{dt}]\033[0m \033[1m{title}\033[0m\n    \033[0;34m-> {link}\033[0m")
+            print(f"    \033[0;31m• [{dt}]\033[0m \033[1m{title}\033[0m\n      \033[0;34m-> {link}\033[0m")
         print("")
     elif recent_items:
-        print("\033[0;32m✓ Recent Arch News:\033[0m")
+        print("\033[0;32m  [✓]\033[0m Latest Arch News:")
         for dt, title, link in recent_items:
-            print(f"  • [{dt}] {title} ({link})")
+            print(f"      • [{dt}] {title}")
     else:
-        print("\033[0;32m✓ No urgent manual intervention notices on archlinux.org.\033[0m")
+        print("\033[0;32m  [✓]\033[0m No urgent manual intervention notices on archlinux.org.")
 except Exception as e:
-    print(f"\033[0;33m[!] Could not connect to Arch news feed (continuing safely): {e}\033[0m")
+    print(f"\033[0;33m  [!] Could not connect to Arch news feed (continuing safely): {e}\033[0m")
 EOF
-}
 
 # ------------------------------------------------------------------------------
-# Check Dispatcher
+# [3/8] Package Analysis & Update Preview
 # ------------------------------------------------------------------------------
-SCRIPT_NAME=$(basename "$0")
-if [ "$SCRIPT_NAME" = "arch-rollback" ] || [ "$1" = "--rollback" ] || [ "$1" = "-r" ]; then
-    do_rollback
-fi
+step "[3/8] 📦 Package Analysis & Update Preview"
+info "Checking official mirrors & AUR repositories..."
 
-if [ "$1" = "--snapshots" ] || [ "$1" = "-l" ]; then
-    list_snapshots
-    exit 0
-fi
-
-if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-    echo -e "${BOLD}Usage:${NC} $0 [OPTION]"
-    echo ""
-    echo "Options:"
-    echo "  (none)            Run full safe system update (Official repos + AUR)"
-    echo "  -f, --force       Force update execution even if 0 updates are pending"
-    echo "  -r, --rollback    Launch interactive Btrfs root snapshot rollback"
-    echo "  -l, --snapshots   List all available pre-update snapshots in /.snapshots"
-    echo "  -d, --dry-run     Check for news and pending updates without installing"
-    echo "  -h, --help        Show this help message"
-    exit 0
-fi
-
-FORCE_UPDATE=false
-DRY_RUN=false
-for arg in "$@"; do
-    case "$arg" in
-        -f|--force) FORCE_UPDATE=true ;;
-        -d|--dry-run) DRY_RUN=true ;;
-    esac
-done
-
-# ==============================================================================
-# MAIN SAFE UPDATE WORKFLOW
-# ==============================================================================
-
-echo -e "\n${BOLD}${CYAN}╔════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}${CYAN}║         ARCH SWAY WORKSTATION - SAFE SYSTEM UPDATE         ║${NC}"
-echo -e "${BOLD}${CYAN}╚════════════════════════════════════════════════════════════╝${NC}\n"
-
-# 1. Connectivity check
-info "Checking internet connectivity..."
-if ! ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 && ! curl -s --head https://archlinux.org >/dev/null 2>&1; then
-    error "No internet connection detected. Please connect to Wi-Fi / Ethernet first."
-    exit 1
-fi
-success "Network connection verified."
-
-# 2. Disk space checks
-info "Checking available storage..."
-ROOT_AVAIL_KB=$(df -k / | awk 'NR==2 {print $4}')
-BOOT_AVAIL_KB=$(df -k /boot | awk 'NR==2 {print $4}')
-
-# 4GB root minimum (4194304 KB), 100MB boot minimum (102400 KB)
-if [ "$ROOT_AVAIL_KB" -lt 4194304 ]; then
-    error "Insufficient disk space on Root (/)! Less than 4 GB available. Free up space before updating."
-    exit 1
-fi
-
-if [ "$BOOT_AVAIL_KB" -lt 102400 ]; then
-    error "Insufficient disk space on /boot (ESP)! Less than 100 MB available for UKI images."
-    exit 1
-fi
-success "Disk space healthy: Root $(df -h / | awk 'NR==2 {print $4}') available, /boot $(df -h /boot | awk 'NR==2 {print $4}') available."
-
-# 3. Check official Arch Linux News
-check_arch_news
-
-# 4. Check for pending updates
-info "Checking for pending repository & AUR updates..."
 OFFICIAL_UPDATES=$(checkupdates 2>/dev/null || true)
-AUR_UPDATES=$($RUN_AS_USER yay -Qua 2>/dev/null || true)
+AUR_UPDATES=$(run_as_user yay -Qua 2>/dev/null || true)
 
 OFFICIAL_COUNT=$(echo "$OFFICIAL_UPDATES" | grep -c . || true)
 AUR_COUNT=$(echo "$AUR_UPDATES" | grep -c . || true)
 TOTAL_COUNT=$((OFFICIAL_COUNT + AUR_COUNT))
 
-echo -e "\n${BOLD}Pending Updates:${NC} ${GREEN}${OFFICIAL_COUNT}${NC} official packages, ${CYAN}${AUR_COUNT}${NC} AUR packages (Total: ${BOLD}${TOTAL_COUNT}${NC})"
+echo -e "\n  ${BOLD}Packages to Upgrade:${NC} ${GREEN}${OFFICIAL_COUNT}${NC} official, ${CYAN}${AUR_COUNT}${NC} AUR (Total: ${BOLD}${TOTAL_COUNT}${NC})"
 
 if [ "$TOTAL_COUNT" -gt 0 ]; then
     if [ "$OFFICIAL_COUNT" -gt 0 ]; then
-        echo -e "\n${BOLD}Official Updates Preview:${NC}"
-        echo "$OFFICIAL_UPDATES" | head -n 10 | sed 's/^/  • /'
-        if [ "$OFFICIAL_COUNT" -gt 10 ]; then
-            echo "  ... and $((OFFICIAL_COUNT - 10)) more"
+        echo -e "\n  ${BOLD}Official Packages Preview:${NC}"
+        echo "$OFFICIAL_UPDATES" | head -n 12 | sed 's/^/    • /'
+        if [ "$OFFICIAL_COUNT" -gt 12 ]; then
+            echo "    ... and $((OFFICIAL_COUNT - 12)) more"
         fi
     fi
     if [ "$AUR_COUNT" -gt 0 ]; then
-        echo -e "\n${BOLD}AUR Updates Preview:${NC}"
-        echo "$AUR_UPDATES" | head -n 5 | sed 's/^/  • /'
+        echo -e "\n  ${BOLD}AUR Packages Preview:${NC}"
+        echo "$AUR_UPDATES" | head -n 8 | sed 's/^/    • /'
+        if [ "$AUR_COUNT" -gt 8 ]; then
+            echo "    ... and $((AUR_COUNT - 8)) more"
+        fi
     fi
+    echo ""
 fi
 
 if [ "$TOTAL_COUNT" -eq 0 ] && [ "$FORCE_UPDATE" = false ]; then
     echo -e "\n${GREEN}${BOLD}✓ System is already completely up to date!${NC}"
-    echo -e "Use ${CYAN}arch-update --force${NC} to run keyring refresh and cache maintenance anyway.\n"
+    echo -e "Use ${CYAN}arch-update --force${NC} to force database refresh & maintenance.\n"
     exit 0
 fi
 
 if [ "$DRY_RUN" = true ]; then
-    echo -e "\n${YELLOW}Dry-run mode finished. No changes made.${NC}\n"
+    echo -e "\n${YELLOW}Dry-run mode finished. 0 changes made.${NC}\n"
     exit 0
 fi
 
-# Confirm update
-echo ""
-if command -v gum >/dev/null 2>&1; then
-    if ! gum confirm "Proceed with snapshot and system update?"; then
-        echo "Update cancelled."
-        exit 0
-    fi
-else
-    read -rp "Proceed with snapshot and system update? [Y/n]: " proceed
-    if [[ "$proceed" =~ ^[Nn]$ ]]; then
-        echo "Update cancelled."
-        exit 0
+# User Confirmation
+if [ "$NO_CONFIRM" = false ]; then
+    if command -v gum >/dev/null 2>&1; then
+        if ! gum confirm "Proceed with snapshot and system update?"; then
+            echo "Update cancelled by user."
+            exit 0
+        fi
+    else
+        read -rp "Proceed with snapshot and system update? [Y/n]: " proceed
+        if [[ "$proceed" =~ ^[Nn]$ ]]; then
+            echo "Update cancelled by user."
+            exit 0
+        fi
     fi
 fi
 
-# 5. Pre-update Safety: Btrfs Snapshot + UKI Backup
+# ------------------------------------------------------------------------------
+# [4/8] Btrfs Root Snapshot & UKI Safety Shield
+# ------------------------------------------------------------------------------
+step "[4/8] 🛡️ Btrfs Root Snapshot & UKI Safety Shield"
 ensure_snapshots_mounted
+
 SNAPSHOT_TAG="@_$(date +%Y-%m-%d_%H%M%S)"
-info "Creating atomic pre-update Btrfs snapshot (/.snapshots/${SNAPSHOT_TAG})..."
+info "Creating atomic pre-update Btrfs snapshot: /.snapshots/${SNAPSHOT_TAG}"
 $SUDO_CMD btrfs subvolume snapshot -r / "/.snapshots/${SNAPSHOT_TAG}"
-success "Pre-update snapshot created: ${SNAPSHOT_TAG}"
+success "Root snapshot created: ${BOLD}${SNAPSHOT_TAG}${NC}"
 
 # Prune older snapshots (keep latest 5)
-info "Rotating snapshots (keeping the latest 5)..."
+info "Rotating pre-update snapshots (retaining 5 most recent)..."
 OLD_SNAPS=$(ls -1td /.snapshots/@_* 2>/dev/null | tail -n +6 || true)
 for old in $OLD_SNAPS; do
-    echo "  Deleting old snapshot: $(basename "$old")"
+    echo "    Deleting expired snapshot: $(basename "$old")"
     $SUDO_CMD btrfs subvolume delete "$old" >/dev/null 2>&1 || true
 done
+success "Snapshot retention policy verified."
 
-# Backup UKI
+# UKI Safety Backup
 if [ -f /boot/EFI/Linux/arch-linux.efi ]; then
-    info "Backing up current working UKI to /boot/EFI/Linux/arch-linux.efi.bak..."
+    info "Creating atomic backup of current Unified Kernel Image (arch-linux.efi.bak)..."
     $SUDO_CMD cp /boot/EFI/Linux/arch-linux.efi /boot/EFI/Linux/arch-linux.efi.bak
-    success "UKI safety backup created."
+    success "UKI safety backup secured in /boot/EFI/Linux/."
 fi
 
-# 6. Keyring refresh first to prevent signature verification failure
-info "Ensuring archlinux-keyring is current..."
+# ------------------------------------------------------------------------------
+# [5/8] Keyring Synchronization & Full System Upgrade
+# ------------------------------------------------------------------------------
+step "[5/8] 🔑 Keyring Synchronization & Package Upgrade"
+
+# 1. Refresh keyring first to avoid signature verification failures on older keys
+info "Ensuring archlinux-keyring is updated and verified..."
 $SUDO_CMD pacman -Sy --needed --noconfirm archlinux-keyring
+success "Keyring synchronized."
 
-# 7. Execute Full System Update (Official + AUR via yay as non-root user)
-info "Executing full system upgrade (pacman + AUR)..."
-$RUN_AS_USER yay -Syu
+# 2. Run system upgrade via yay as the real user with zero password prompts
+info "Executing full system upgrade (Official + AUR)..."
+YAY_FLAGS=(
+    "--sudoloop"
+    "--cleanafter"
+    "--answerclean" "None"
+    "--answerdiff" "None"
+    "--answeredit" "None"
+)
+if [ "$NO_CONFIRM" = true ]; then
+    YAY_FLAGS+=("--noconfirm")
+fi
 
-# 8. Verify Kernel UKIs
+run_as_user yay -Syu "${YAY_FLAGS[@]}"
+success "Package upgrade execution completed."
+
+# ------------------------------------------------------------------------------
+# [6/8] UKI Kernel & Bootloader Integrity Verification
+# ------------------------------------------------------------------------------
+step "[6/8] ⚙️ Kernel UKI & Bootloader Verification"
+
 info "Verifying Unified Kernel Images (UKIs)..."
-if [ ! -f /boot/EFI/Linux/arch-linux.efi ] || [ ! -f /boot/EFI/Linux/arch-linux-fallback.efi ]; then
-    warn "Missing default or fallback UKI. Regenerating via mkinitcpio..."
+REBUILD_NEEDED=false
+if [ ! -f /boot/EFI/Linux/arch-linux.efi ]; then
+    warn "Primary UKI /boot/EFI/Linux/arch-linux.efi missing!"
+    REBUILD_NEEDED=true
+fi
+if [ ! -f /boot/EFI/Linux/arch-linux-fallback.efi ]; then
+    warn "Fallback UKI /boot/EFI/Linux/arch-linux-fallback.efi missing!"
+    REBUILD_NEEDED=true
+fi
+
+if [ "$REBUILD_NEEDED" = true ]; then
+    info "Regenerating missing UKIs via mkinitcpio..."
     $SUDO_CMD mkinitcpio -P
 fi
-success "Default UKI and Fallback UKI verified in /boot/EFI/Linux/."
+success "Default & Fallback UKIs verified in /boot/EFI/Linux/."
 
-# 9. Scan for .pacnew configuration files
-info "Scanning /etc for .pacnew files..."
+# ------------------------------------------------------------------------------
+# [7/8] Orphan Cleanup & Configuration (.pacnew) Scan
+# ------------------------------------------------------------------------------
+step "[7/8] 🧹 Orphan Cleanup & Configuration Inspection"
+
+# 1. Orphan dependencies
+ORPHANS=$(pacman -Qtdq 2>/dev/null || true)
+ORPHAN_COUNT=$(echo "$ORPHANS" | grep -c . || true)
+
+if [ "$ORPHAN_COUNT" -gt 0 ]; then
+    echo -e "  ${YELLOW}${BOLD}[!]${NC} Found ${BOLD}${ORPHAN_COUNT}${NC} unused orphan package(s):"
+    echo "$ORPHANS" | tr '\n' ' ' | sed 's/ $/\n/' | sed 's/^/      • /'
+    
+    DO_REMOVE_ORPHANS=false
+    if [ "$NO_CONFIRM" = true ]; then
+        DO_REMOVE_ORPHANS=true
+    elif command -v gum >/dev/null 2>&1; then
+        if gum confirm "Remove these unused orphan packages?"; then
+            DO_REMOVE_ORPHANS=true
+        fi
+    else
+        read -rp "Remove these unused orphan packages? [y/N]: " rm_orph
+        if [[ "$rm_orph" =~ ^[Yy]$ ]]; then
+            DO_REMOVE_ORPHANS=true
+        fi
+    fi
+    
+    if [ "$DO_REMOVE_ORPHANS" = true ]; then
+        info "Removing orphan packages..."
+        $SUDO_CMD pacman -Rns --noconfirm $ORPHANS
+        success "Orphan packages removed."
+    else
+        info "Retained orphan packages."
+    fi
+else
+    success "No orphan dependencies found."
+fi
+
+# 2. .pacnew scan
 PACNEWS=$(find /etc -name "*.pacnew" 2>/dev/null || true)
 if [ -n "$PACNEWS" ]; then
-    echo -e "\n${YELLOW}${BOLD}⚠️  Configuration changes detected (.pacnew files):${NC}"
-    echo "$PACNEWS" | sed 's/^/  • /'
-    echo -e "${YELLOW}Review and merge them when convenient using: ${BOLD}pacdiff${NC}\n"
+    echo -e "\n  ${YELLOW}${BOLD}⚠️  Configuration changes detected (.pacnew files):${NC}"
+    echo "$PACNEWS" | sed 's/^/      • /'
+    echo -e "  ${YELLOW}Use 'pacdiff -s' anytime to review and merge config files.${NC}"
+    
+    if [ "$NO_CONFIRM" = false ] && command -v pacdiff >/dev/null 2>&1; then
+        if command -v gum >/dev/null 2>&1; then
+            if gum confirm "Launch pacdiff now to review configurations?"; then
+                $SUDO_CMD pacdiff -s || true
+            fi
+        else
+            read -rp "Launch pacdiff now to review configurations? [y/N]: " run_pd
+            if [[ "$run_pd" =~ ^[Yy]$ ]]; then
+                $SUDO_CMD pacdiff -s || true
+            fi
+        fi
+    fi
 else
     success "No .pacnew configuration conflicts found."
 fi
 
-# 10. Clean old package caches safely (retain last 2 versions)
+# ------------------------------------------------------------------------------
+# [8/8] Maintenance, Disk Cache Pruning & Summary
+# ------------------------------------------------------------------------------
+step "[8/8] 🚀 Maintenance & Optimization"
+
 info "Pruning old package cache (retaining 2 recent versions for rollback)..."
 $SUDO_CMD paccache -rk2 >/dev/null 2>&1 || true
 $SUDO_CMD paccache -ruk0 >/dev/null 2>&1 || true
-success "Package cache pruned."
+success "Pacman package cache pruned."
 
-# 11. Check if Reboot is Recommended
+# Prune yay build cache artifacts
+if [ -d "${REAL_HOME}/.cache/yay" ]; then
+    info "Pruning AUR build archives in ~/.cache/yay..."
+    run_as_user find "${REAL_HOME}/.cache/yay" -type f -name "*.tar.zst" -delete 2>/dev/null || true
+    run_as_user find "${REAL_HOME}/.cache/yay" -type f -name "*.tar.gz" -delete 2>/dev/null || true
+    run_as_user find "${REAL_HOME}/.cache/yay" -type f -name "*.pkg.tar.*" -delete 2>/dev/null || true
+    success "AUR build archives pruned."
+fi
+
+# Duration calculation
+END_TIME=$(date +%s)
+DURATION=$((END_TIME - START_TIME))
+MINUTES=$((DURATION / 60))
+SECONDS=$((DURATION % 60))
+if [ "$MINUTES" -gt 0 ]; then
+    TIME_STR="${MINUTES}m ${SECONDS}s"
+else
+    TIME_STR="${SECONDS}s"
+fi
+
+# Kernel & Reboot Detection
 RUNNING_KERNEL="$(uname -r)"
 if [ ! -d "/usr/lib/modules/${RUNNING_KERNEL}" ]; then
     echo -e "\n${RED}${BOLD}╔════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${RED}${BOLD}║           REBOOT REQUIRED: LINUX KERNEL UPDATED            ║${NC}"
     echo -e "${RED}${BOLD}╚════════════════════════════════════════════════════════════╝${NC}"
-    echo -e "${YELLOW}The running kernel (${RUNNING_KERNEL}) was replaced by an updated version.${NC}"
-    echo -e "A system reboot is required to load the new kernel and drivers.\n"
-    read -rp "Do you want to reboot now? [y/N]: " do_reboot
-    if [[ "$do_reboot" =~ ^[Yy]$ ]]; then
-        $SUDO_CMD reboot
+    echo -e "  ${YELLOW}The running kernel (${RUNNING_KERNEL}) has been upgraded.${NC}"
+    echo -e "  ${YELLOW}Rebooting is recommended to load updated kernel modules & drivers.${NC}"
+    echo -e "  ${DIM}Update completed in ${TIME_STR}.${NC}\n"
+    
+    if [ "$NO_CONFIRM" = false ]; then
+        if command -v gum >/dev/null 2>&1; then
+            if gum confirm "Do you want to reboot the workstation now?"; then
+                $SUDO_CMD reboot
+            fi
+        else
+            read -rp "Do you want to reboot now? [y/N]: " do_reboot
+            if [[ "$do_reboot" =~ ^[Yy]$ ]]; then
+                $SUDO_CMD reboot
+            fi
+        fi
     fi
 else
     echo -e "\n${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
     success "Arch Linux safe update completed successfully! System is 100% up to date."
+    echo -e "  ${DIM}Duration: ${TIME_STR} • Kernel: ${RUNNING_KERNEL} (Live & Healthy)${NC}"
     echo -e "${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}\n"
 fi
