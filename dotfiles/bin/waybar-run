@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # 🚀 Waybar Supervisor for Sway
-# Ensures Waybar launches reliably on boot and survives config reloads
+# Ensures Waybar launches reliably on boot and exits cleanly without respawn loops
+# when Sway/Wayland terminates.
 # ==============================================================================
 
 LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -10,33 +11,61 @@ LOGFILE="$LOGDIR/waybar.log"
 exec 1>> "$LOGFILE" 2>&1
 echo "=== waybar-run invoked: $(date) ==="
 
+STOPPING=false
+WAYBAR_PID=""
+
+handle_stop() {
+    STOPPING=true
+    if [ -n "$WAYBAR_PID" ]; then
+        kill -TERM "$WAYBAR_PID" 2>/dev/null || true
+    fi
+    exit 0
+}
+trap handle_stop TERM INT HUP
+
 # 1. Kill any existing Waybar processes
-pkill -x waybar 2>/dev/null
-while pgrep -x waybar >/dev/null 2>&1; do
+pkill -x waybar 2>/dev/null || true
+for _ in {1..20}; do
+    pgrep -x waybar >/dev/null 2>&1 || break
     sleep 0.05
 done
 
 # 2. Ensure Wayland display & Sway socket are available (up to 5s)
-for i in {1..50}; do
-    if [ -n "$WAYLAND_DISPLAY" ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/$WAYLAND_DISPLAY" ]; then
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+for _ in {1..50}; do
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
         break
     fi
     sleep 0.1
 done
 
-# 3. Supervised launch: auto-restart on early boot crash
-while true; do
+# 3. Supervised launch: auto-restart only while Wayland/Sway session is still alive
+while [ "$STOPPING" = false ]; do
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ ! -S "${RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+        echo "[$(date)] Wayland display socket missing; exiting supervisor cleanly."
+        exit 0
+    fi
+
     echo "[$(date)] Starting /usr/bin/waybar..."
-    /usr/bin/waybar
+    /usr/bin/waybar &
+    WAYBAR_PID=$!
+    wait "$WAYBAR_PID"
     EXIT_CODE=$?
+    WAYBAR_PID=""
     echo "[$(date)] Waybar exited with code $EXIT_CODE"
 
-    # Clean termination via SIGTERM/SIGINT (pkill on reload or shutdown)
-    if [ $EXIT_CODE -eq 143 ] || [ $EXIT_CODE -eq 130 ]; then
+    # Clean termination via SIGTERM/SIGINT/SIGHUP or shutdown request
+    if [ "$STOPPING" = true ] || [ "$EXIT_CODE" -eq 143 ] || [ "$EXIT_CODE" -eq 130 ] || [ "$EXIT_CODE" -eq 129 ]; then
         echo "[$(date)] Clean exit requested. Exiting supervisor."
         exit 0
     fi
 
-    # If crashed unexpectedly, wait 1s and restart
+    # Check if Sway/Wayland is shutting down (prevents mid-shutdown respawn race!)
+    if [ ! -S "${RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-1}" ] || ! swaymsg -t get_version >/dev/null 2>&1; then
+        echo "[$(date)] Sway session no longer reachable. Exiting supervisor cleanly."
+        exit 0
+    fi
+
+    # Unexpected runtime crash during active session: brief wait and restart
     sleep 1
 done

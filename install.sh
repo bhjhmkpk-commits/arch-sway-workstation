@@ -117,6 +117,10 @@ sudo ln -sf "$HOME/.local/bin/yt-dlp-menu" "/usr/local/bin/yt-dlp-menu"
 sudo ln -sf "$HOME/.local/bin/arch-update" "/usr/local/bin/arch-update"
 sudo ln -sf "$HOME/.local/bin/arch-update" "/usr/local/bin/arch-rollback"
 sudo ln -sf "$HOME/.local/bin/default-browser" "/usr/local/bin/default-browser"
+sudo ln -sf "$HOME/.local/bin/sys-power" "/usr/local/bin/sys-power"
+sudo ln -sf "/usr/local/bin/sys-power" "/usr/local/bin/shutdown"
+sudo ln -sf "/usr/local/bin/sys-power" "/usr/local/bin/poweroff"
+sudo ln -sf "/usr/local/bin/sys-power" "/usr/local/bin/reboot"
 
 # Deploy Polkit rules for passwordless Ventoy
 if [ -f "$SCRIPT_DIR/dotfiles/config/polkit-1/50-ventoy.rules" ]; then
@@ -148,7 +152,8 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 # 9. Enable systemd user services
 echo -e "\n${BLUE}⚡ Step 6/7: Activating user systemd services...${NC}"
 systemctl --user daemon-reload
-systemctl --user enable cliphist.service swayidle.service sway-wellbeing.service 2>/dev/null || true
+systemctl --user reenable cliphist.service swayidle.service sway-wellbeing.service phone-clip.service 2>/dev/null || \
+    systemctl --user enable cliphist.service swayidle.service sway-wellbeing.service phone-clip.service 2>/dev/null || true
 
 # 10. Install AUR Packages (Ventoy, UAD, LocalSend, Brave)
 echo -e "\n${YELLOW}📦 Step 7/8: Installing AUR Packages...${NC}"

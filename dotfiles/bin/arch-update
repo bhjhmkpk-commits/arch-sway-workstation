@@ -54,6 +54,14 @@ error() {
     echo -e "  ${RED}${BOLD}[✗]${NC} $1"
 }
 
+trigger_reboot() {
+    if command -v sys-power >/dev/null 2>&1; then
+        exec sys-power reboot
+    else
+        exec $SUDO_CMD systemctl reboot -i
+    fi
+}
+
 # ------------------------------------------------------------------------------
 # Early Argument Handling (No sudo required for help or check)
 # ------------------------------------------------------------------------------
@@ -292,7 +300,7 @@ do_rollback() {
 
     read -rp "Do you want to reboot now? [y/N]: " do_reboot
     if [[ "$do_reboot" =~ ^[Yy]$ ]]; then
-        $SUDO_CMD reboot
+        trigger_reboot
     fi
     exit 0
 }
@@ -693,12 +701,12 @@ if [ ! -d "/usr/lib/modules/${RUNNING_KERNEL}" ]; then
     if [ "$NO_CONFIRM" = false ]; then
         if command -v gum >/dev/null 2>&1; then
             if gum confirm "Do you want to reboot the workstation now?"; then
-                $SUDO_CMD reboot
+                trigger_reboot
             fi
         else
             read -rp "Do you want to reboot now? [y/N]: " do_reboot
             if [[ "$do_reboot" =~ ^[Yy]$ ]]; then
-                $SUDO_CMD reboot
+                trigger_reboot
             fi
         fi
     fi

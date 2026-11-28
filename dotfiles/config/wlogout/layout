@@ -1,36 +1,36 @@
 {
     "label" : "lock",
-    "action" : "swaylock",
+    "action" : "~/.local/bin/sys-power lock",
     "text" : "Lock",
     "keybind" : "l"
 }
 {
     "label" : "suspend",
-    "action" : "systemctl suspend",
+    "action" : "~/.local/bin/sys-power suspend",
     "text" : "Sleep",
     "keybind" : "u"
 }
 {
     "label" : "logout",
-    "action" : "swaymsg exit",
+    "action" : "~/.local/bin/sys-power logout",
     "text" : "Logout",
     "keybind" : "e"
 }
 {
     "label" : "hibernate",
-    "action" : "systemctl hibernate",
+    "action" : "~/.local/bin/sys-power hibernate",
     "text" : "Hibernate",
     "keybind" : "h"
 }
 {
     "label" : "reboot",
-    "action" : "systemctl reboot -i",
+    "action" : "~/.local/bin/sys-power reboot",
     "text" : "Reboot",
     "keybind" : "r"
 }
 {
     "label" : "shutdown",
-    "action" : "systemctl poweroff -i",
+    "action" : "~/.local/bin/sys-power poweroff",
     "text" : "Shutdown",
     "keybind" : "s"
 }

@@ -60,8 +60,8 @@ for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performa
 for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo performance > "$e" 2>/dev/null || true; done
 for b in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do echo performance > "$b" 2>/dev/null || true; done
 
-echo "==> 9. Optimizing shutdown timeouts (10s), watchdog (15s) and preventing poweroff hang..."
-mkdir -p /etc/systemd/system.conf.d /etc/systemd/user.conf.d /etc/modprobe.d
+echo "==> 9. Optimizing shutdown timeouts (5s user / 6s sys), logind inhibitors (2s), watchdog & ACPI..."
+mkdir -p /etc/systemd/system.conf.d /etc/systemd/user.conf.d /etc/systemd/logind.conf.d /etc/modprobe.d
 cat << 'EOF' > /etc/modprobe.d/blacklist-mei.conf
 # Arch Sway Workstation - Prevent Intel ME from stalling ACPI poweroff
 blacklist mei
@@ -69,15 +69,21 @@ blacklist mei_me
 EOF
 cat << 'EOF' > /etc/systemd/system.conf.d/timeout.conf
 [Manager]
-DefaultTimeoutStopSec=10s
-DefaultTimeoutAbortSec=10s
+DefaultTimeoutStopSec=6s
+DefaultTimeoutAbortSec=6s
 ShutdownWatchdogSec=15s
 WatchdogDevice=/dev/watchdog
 EOF
 cat << 'EOF' > /etc/systemd/user.conf.d/timeout.conf
 [Manager]
-DefaultTimeoutStopSec=10s
-DefaultTimeoutAbortSec=10s
+DefaultTimeoutStopSec=5s
+DefaultTimeoutAbortSec=5s
+EOF
+cat << 'EOF' > /etc/systemd/logind.conf.d/power.conf
+[Login]
+InhibitDelayMaxSec=2s
+HandlePowerKey=poweroff
+HandlePowerKeyLongPress=poweroff
 EOF
 systemctl daemon-reexec 2>/dev/null || true
 

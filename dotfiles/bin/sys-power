@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# ⚡ Arch Sway Workstation - Distro-Grade Unified Power & Session Orchestrator
+# ==============================================================================
+# Single source of truth for poweroff, reboot, logout, suspend, hibernate & lock.
+# Also acts as smart CLI replacement for `shutdown`, `poweroff`, and `reboot`.
+#
+# Architecture:
+#   1. Resolves active Wayland/Sway session (even when invoked via `sudo`).
+#   2. Acquires non-blocking lock to prevent duplicate competing calls.
+#   3. Detaches from calling PTY (`setsid` + `SIGHUP` ignore) so closing `foot`
+#      never aborts the shutdown sequence mid-flight.
+#   4. Dismisses overlays (`wlogout`/`wofi`) & stops `waybar-run` cleanly.
+#   5. Sends graceful close (`WM_DELETE_WINDOW` / `xdg_toplevel_close`) to all
+#      GUI windows via Sway IPC and waits dynamically (0.1s–2.5s max) so
+#      browsers (Brave/Chromium) flush profiles & drop inhibitors cleanly.
+#   6. Flushes user daemons (`sway-wellbeing`, `sway-session.target`) & Btrfs sync.
+#   7. Executes `/usr/bin/systemctl` (never recursing on wrapper symlinks).
+# ==============================================================================
+
+set -uo pipefail
+
+INVOKED_AS="$(basename "$0")"
+DRY_RUN=false
+DETACHED=false
+ACTION=""
+EXTRA_ARGS=()
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+log_msg() {
+    local msg="$1"
+    logger -t sys-power "$msg" 2>/dev/null || true
+    if [ "$DRY_RUN" = true ] || [ "$DETACHED" = true ] || [ -t 1 ]; then
+        printf '[sys-power] %s\n' "$msg"
+    fi
+}
+
+show_help() {
+    cat <<EOF
+Usage: sys-power <action> [options]
+   or: shutdown | poweroff | reboot [options]
+
+Actions:
+  poweroff, shutdown    Gracefully close apps, sync Btrfs, and power off immediately
+  reboot                Gracefully close apps, sync Btrfs, and reboot immediately
+  bios                  Gracefully close apps and reboot into UEFI/BIOS firmware setup
+  logout                Gracefully close apps, stop session services, and exit Sway
+  suspend               Lock screen cleanly, sync disks, and suspend to RAM
+  hibernate             Lock screen cleanly, sync disks, and hibernate to disk
+  lock                  Dismiss overlays and lock screen with swaylock
+  status                Show detected Sway session, open windows, and inhibitors
+
+Options:
+  --dry-run             Print exact teardown plan without executing power action
+  --firmware-setup      (with reboot) Reboot directly into UEFI/BIOS setup
+  -h, --help            Show this help message
+EOF
+}
+
+# ── Argument Parsing (Handles sys-power, shutdown, poweroff, reboot) ──────────
+
+parse_args() {
+    case "$INVOKED_AS" in
+        shutdown)
+            # Check for scheduled/cancel/query flags that belong to native /usr/bin/shutdown
+            local passthrough=false
+            local want_reboot=false
+            local arg
+            for arg in "$@"; do
+                case "$arg" in
+                    -c|--show|-k|--help)
+                        exec /usr/bin/shutdown "$@"
+                        ;;
+                    -r|--reboot)
+                        want_reboot=true
+                        ;;
+                    -h|-H|-P|--halt|--poweroff|--no-wall|now|--dry-run|--worker)
+                        ;;
+                    +*|*:*)
+                        # Future scheduled time (+5, 23:00, etc.) -> hand off to native shutdown
+                        passthrough=true
+                        ;;
+                    -*)
+                        passthrough=true
+                        ;;
+                esac
+            done
+
+            if [ "$passthrough" = true ]; then
+                exec /usr/bin/shutdown "$@"
+            fi
+
+            ACTION="$( [ "$want_reboot" = true ] && echo "reboot" || echo "poweroff" )"
+            for arg in "$@"; do
+                case "$arg" in
+                    --dry-run) DRY_RUN=true ;;
+                    --worker)  DETACHED=true ;;
+                    --firmware-setup) EXTRA_ARGS+=("$arg") ;;
+                esac
+            done
+            ;;
+
+        poweroff)
+            ACTION="poweroff"
+            for arg in "$@"; do
+                case "$arg" in
+                    --help) exec /usr/bin/poweroff --help ;;
+                    --dry-run) DRY_RUN=true ;;
+                    --worker) DETACHED=true ;;
+                    -f|--force)
+                        if [ "$DRY_RUN" = false ]; then
+                            exec /usr/bin/systemctl poweroff -f
+                        fi
+                        ;;
+                esac
+            done
+            ;;
+
+        reboot)
+            ACTION="reboot"
+            for arg in "$@"; do
+                case "$arg" in
+                    --help) exec /usr/bin/reboot --help ;;
+                    --dry-run) DRY_RUN=true ;;
+                    --worker) DETACHED=true ;;
+                    --firmware-setup|--boot-loader-entry=*|--boot-loader-menu=*)
+                        EXTRA_ARGS+=("$arg")
+                        ;;
+                    -f|--force)
+                        if [ "$DRY_RUN" = false ]; then
+                            exec /usr/bin/systemctl reboot -f
+                        fi
+                        ;;
+                esac
+            done
+            ;;
+
+        *)
+            if [ $# -eq 0 ]; then
+                show_help
+                exit 0
+            fi
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    poweroff|shutdown) ACTION="poweroff" ;;
+                    reboot)            ACTION="reboot" ;;
+                    bios)              ACTION="reboot"; EXTRA_ARGS+=("--firmware-setup") ;;
+                    logout)            ACTION="logout" ;;
+                    suspend|sleep)     ACTION="suspend" ;;
+                    hibernate)         ACTION="hibernate" ;;
+                    lock)              ACTION="lock" ;;
+                    status)            ACTION="status" ;;
+                    --dry-run)         DRY_RUN=true ;;
+                    --worker)          DETACHED=true ;;
+                    --firmware-setup|--boot-loader-entry=*|--boot-loader-menu=*)
+                        EXTRA_ARGS+=("$1")
+                        ;;
+                    -h|--help)
+                        show_help
+                        exit 0
+                        ;;
+                    *)
+                        echo "Unknown option or action: $1" >&2
+                        show_help >&2
+                        exit 1
+                        ;;
+                esac
+                shift
+            done
+            ;;
+    esac
+
+    if [ -z "$ACTION" ]; then
+        show_help >&2
+        exit 1
+    fi
+}
+
+# ── Session Environment Discovery (Works as User OR via Sudo/Root) ────────────
+
+resolve_session_env() {
+    if [ "$EUID" -eq 0 ]; then
+        TARGET_USER="${SUDO_USER:-}"
+        if [ -z "$TARGET_USER" ]; then
+            # Find active graphical/wayland session user if invoked from plain root shell
+            TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$4 != "greeter" && $3 != "" {print $3; exit}')"
+        fi
+        if [ -n "$TARGET_USER" ]; then
+            TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo "")"
+        else
+            TARGET_UID=""
+        fi
+    else
+        TARGET_USER="$USER"
+        TARGET_UID="$(id -u)"
+    fi
+
+    if [ -n "${TARGET_UID:-}" ] && [ -d "/run/user/${TARGET_UID}" ]; then
+        TARGET_RUNTIME="/run/user/${TARGET_UID}"
+        TARGET_DBUS="unix:path=${TARGET_RUNTIME}/bus"
+
+        # Resolve active Sway IPC socket
+        if [ -n "${SWAYSOCK:-}" ] && [ -S "${SWAYSOCK}" ]; then
+            TARGET_SWAYSOCK="${SWAYSOCK}"
+        else
+            TARGET_SWAYSOCK="$(ls -t "${TARGET_RUNTIME}"/sway-ipc."${TARGET_UID}".*.sock 2>/dev/null | head -n1 || true)"
+        fi
+
+        # Resolve active Wayland display
+        if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${TARGET_RUNTIME}/${WAYLAND_DISPLAY}" ]; then
+            TARGET_WAYLAND="${WAYLAND_DISPLAY}"
+        else
+            local wl_sock
+            wl_sock="$(ls -t "${TARGET_RUNTIME}"/wayland-[0-9] 2>/dev/null | head -n1 || true)"
+            TARGET_WAYLAND="$(basename "${wl_sock:-}")"
+        fi
+    else
+        TARGET_RUNTIME=""
+        TARGET_DBUS=""
+        TARGET_SWAYSOCK=""
+        TARGET_WAYLAND=""
+    fi
+}
+
+# Run a command inside the target user's Wayland/DBus context
+run_in_session() {
+    [ -n "${TARGET_USER:-}" ] && [ -n "${TARGET_RUNTIME:-}" ] || return 1
+
+    if [ "$EUID" -eq 0 ]; then
+        runuser -u "$TARGET_USER" -- env \
+            XDG_RUNTIME_DIR="$TARGET_RUNTIME" \
+            DBUS_SESSION_BUS_ADDRESS="$TARGET_DBUS" \
+            SWAYSOCK="${TARGET_SWAYSOCK:-}" \
+            WAYLAND_DISPLAY="${TARGET_WAYLAND:-}" \
+            "$@"
+    else
+        XDG_RUNTIME_DIR="$TARGET_RUNTIME" \
+        DBUS_SESSION_BUS_ADDRESS="$TARGET_DBUS" \
+        SWAYSOCK="${TARGET_SWAYSOCK:-}" \
+        WAYLAND_DISPLAY="${TARGET_WAYLAND:-}" \
+        "$@"
+    fi
+}
+
+sway_ipc() {
+    [ -n "${TARGET_SWAYSOCK:-}" ] && [ -S "${TARGET_SWAYSOCK}" ] || return 1
+    run_in_session swaymsg -s "$TARGET_SWAYSOCK" "$@"
+}
+
+# List all open Sway windows (both tiled `con` and floating/scratchpad `floating_con`)
+get_open_windows_json() {
+    sway_ipc -t get_tree 2>/dev/null | jq -c '[recurse(.nodes[]?, .floating_nodes[]?) | select(.pid != null and (.type == "con" or .type == "floating_con")) | {id: .id, pid: .pid, app: (.app_id // .window_properties.class // "window")}]' 2>/dev/null || echo "[]"
+}
+
+# ── Status Inspection ─────────────────────────────────────────────────────────
+
+show_status() {
+    echo "Session User   : ${TARGET_USER:-none} (UID: ${TARGET_UID:-none})"
+    echo "Runtime Dir    : ${TARGET_RUNTIME:-none}"
+    echo "Wayland Display: ${TARGET_WAYLAND:-none}"
+    echo "Sway Socket    : ${TARGET_SWAYSOCK:-none}"
+    if [ -n "${TARGET_SWAYSOCK:-}" ]; then
+        local wins
+        wins="$(get_open_windows_json)"
+        echo "Open Windows   : $(echo "$wins" | jq 'length')"
+        echo "$wins" | jq -r '.[] | "  • [\(.id)] pid=\(.pid) app=\(.app)"'
+    fi
+    echo ""
+    echo "Systemd Shutdown/Sleep Inhibitors:"
+    /usr/bin/systemd-inhibit --list --no-pager 2>/dev/null || true
+    echo ""
+    echo "Systemd Stop Timeouts:"
+    /usr/bin/systemctl show -p DefaultTimeoutStopUSec -p DefaultTimeoutAbortUSec 2>/dev/null || true
+}
+
+# ── Graceful Teardown Pipeline ────────────────────────────────────────────────
+
+dismiss_overlays() {
+    run_in_session pkill -TERM -x wlogout 2>/dev/null || true
+    run_in_session pkill -TERM -x wofi 2>/dev/null || true
+}
+
+lock_screen_clean() {
+    dismiss_overlays
+    if [ -n "${TARGET_WAYLAND:-}" ] && command -v swaylock >/dev/null 2>&1; then
+        if ! run_in_session pgrep -x swaylock >/dev/null 2>&1; then
+            run_in_session swaylock -f >/dev/null 2>&1 || true
+            # Give compositor 250ms to render the lock surface before panel/RAM sleeps
+            sleep 0.25
+        fi
+    fi
+}
+
+graceful_session_teardown() {
+    local label="$1"
+
+    if [ "$DRY_RUN" = true ]; then
+        log_msg "[DRY-RUN] Action: $label (extras: ${EXTRA_ARGS[*]:-none})"
+        log_msg "[DRY-RUN] Would dismiss wlogout/wofi & notify user"
+        log_msg "[DRY-RUN] Would gracefully close Sway windows:"
+        get_open_windows_json | jq -r '.[] | "  • [con_id=\(.id)] \(.app) (PID \(.pid))"'
+        log_msg "[DRY-RUN] Would stop waybar-run, nightlight, sway-wellbeing & sway-session.target"
+        log_msg "[DRY-RUN] Would flush Btrfs buffers (sync)"
+        case "$ACTION" in
+            logout)   log_msg "[DRY-RUN] Final command: swaymsg exit" ;;
+            poweroff) log_msg "[DRY-RUN] Final command: /usr/bin/systemctl poweroff -i" ;;
+            reboot)   log_msg "[DRY-RUN] Final command: /usr/bin/systemctl reboot -i ${EXTRA_ARGS[*]:-}" ;;
+        esac
+        return 0
+    fi
+
+    # 1. Dismiss power overlay immediately so it never freezes on screen
+    dismiss_overlays
+
+    # 2. Send clean visual feedback via Mako if Sway session is live
+    if [ -n "${TARGET_WAYLAND:-}" ] && command -v notify-send >/dev/null 2>&1; then
+        run_in_session notify-send -a "System Power" -t 2000 -u normal "⚡ $label" "Saving apps and syncing filesystem..." >/dev/null 2>&1 || true
+    fi
+
+    if [ -n "${TARGET_SWAYSOCK:-}" ] && [ -S "${TARGET_SWAYSOCK}" ]; then
+        # 3. Stop status bar supervisor & screen temperature daemon first so they never respawn mid-shutdown
+        run_in_session pkill -TERM -f "waybar-run" 2>/dev/null || true
+        run_in_session pkill -TERM -x "waybar" 2>/dev/null || true
+        run_in_session pkill -TERM -x "wlsunset" 2>/dev/null || true
+
+        # 4. Ask all GUI windows to close cleanly (WM_DELETE_WINDOW / xdg_toplevel.close)
+        local win_json win_ids
+        win_json="$(get_open_windows_json)"
+        win_ids="$(echo "$win_json" | jq -r '.[].id' 2>/dev/null || true)"
+
+        if [ -n "$win_ids" ]; then
+            log_msg "Closing $(echo "$win_ids" | wc -l) GUI window(s) gracefully..."
+            local id
+            for id in $win_ids; do
+                sway_ipc "[con_id=$id] kill" >/dev/null 2>&1 || true
+            done
+
+            # Dynamic fast poll: exit loop the instant all apps finish saving (up to 2.5s max)
+            local i remaining
+            for i in $(seq 1 50); do
+                remaining="$(get_open_windows_json | jq 'length' 2>/dev/null || echo 0)"
+                if [ "$remaining" -eq 0 ]; then
+                    break
+                fi
+                sleep 0.05
+            done
+
+            # If a stubborn app still hangs after 2.5s, send SIGTERM to its PID directly
+            local stuck_pids
+            stuck_pids="$(get_open_windows_json | jq -r '.[].pid' 2>/dev/null || true)"
+            if [ -n "$stuck_pids" ]; then
+                log_msg "Terminating lingering window PIDs: $(echo "$stuck_pids" | tr '\n' ' ')"
+                for pid in $stuck_pids; do
+                    kill -TERM "$pid" 2>/dev/null || true
+                done
+                sleep 0.25
+            fi
+        fi
+
+        # 5. Stop wellbeing daemon & Wayland user services cleanly so state.json is flushed
+        run_in_session pkill -TERM -f "sway-wellbeing daemon" 2>/dev/null || true
+        run_in_session /usr/bin/systemctl --user stop sway-session.target swayidle.service cliphist.service phone-clip.service sway-wellbeing.service >/dev/null 2>&1 || true
+    fi
+
+    # 6. Flush filesystem dirty pages (Btrfs) prior to kernel handoff
+    sync
+
+    # 7. Execute final power transition
+    case "$ACTION" in
+        logout)
+            log_msg "Exiting Sway session..."
+            sway_ipc exit >/dev/null 2>&1 || true
+            ;;
+        poweroff)
+            log_msg "Executing /usr/bin/systemctl poweroff -i"
+            if [ "$EUID" -eq 0 ]; then
+                exec /usr/bin/systemctl poweroff -i
+            else
+                exec /usr/bin/systemctl --no-block poweroff -i || exec /usr/bin/systemctl poweroff -i
+            fi
+            ;;
+        reboot)
+            log_msg "Executing /usr/bin/systemctl reboot -i ${EXTRA_ARGS[*]:-}"
+            if [ "$EUID" -eq 0 ]; then
+                exec /usr/bin/systemctl reboot -i "${EXTRA_ARGS[@]}"
+            else
+                exec /usr/bin/systemctl --no-block reboot -i "${EXTRA_ARGS[@]}" || exec /usr/bin/systemctl reboot -i "${EXTRA_ARGS[@]}"
+            fi
+            ;;
+    esac
+}
+
+# ── Main Entrypoint ───────────────────────────────────────────────────────────
+
+parse_args "$@"
+resolve_session_env
+
+if [ "$ACTION" = "status" ]; then
+    show_status
+    exit 0
+fi
+
+# Non-destructive immediate actions don't need detaching
+if [ "$ACTION" = "lock" ]; then
+    if [ "$DRY_RUN" = true ]; then
+        log_msg "[DRY-RUN] Would dismiss overlays and run swaylock -f"
+        exit 0
+    fi
+    lock_screen_clean
+    exit 0
+fi
+
+if [ "$ACTION" = "suspend" ] || [ "$ACTION" = "hibernate" ]; then
+    if [ "$DRY_RUN" = true ]; then
+        log_msg "[DRY-RUN] Would lock screen cleanly, sync, and run /usr/bin/systemctl $ACTION"
+        exit 0
+    fi
+    lock_screen_clean
+    sync
+    exec /usr/bin/systemctl "$ACTION"
+fi
+
+# Destructive actions (poweroff, reboot, logout):
+# Detach via setsid when attached to a terminal so closing `foot` never kills us mid-flight
+if [ "$DRY_RUN" = false ] && [ "$DETACHED" = false ] && [ -n "${TARGET_SWAYSOCK:-}" ]; then
+    if [ -t 1 ]; then
+        printf '\033[1;32m⚡ Initiating safe %s...\033[0m\n' "$ACTION"
+    fi
+    trap '' HUP
+    SELF_PATH="$(readlink -f "$0")"
+    LOG_TARGET="${TARGET_RUNTIME:-/tmp}/sys-power-${EUID}.log"
+    setsid "$SELF_PATH" "$ACTION" --worker "${EXTRA_ARGS[@]}" </dev/null >"$LOG_TARGET" 2>&1 &
+    # Allow brief grace for parent terminal exit / wlogout closure without failing
+    sleep 0.1
+    exit 0
+fi
+
+# Prevent double-invocation races inside the worker
+trap '' HUP
+LOCK_FILE="${TARGET_RUNTIME:-/tmp}/sys-power-${EUID}.lock"
+exec 9>"$LOCK_FILE" 2>/dev/null || true
+if ! flock -n 9 2>/dev/null; then
+    log_msg "Power action already in progress; ignoring duplicate request."
+    exit 0
+fi
+
+case "$ACTION" in
+    poweroff) graceful_session_teardown "Powering Off" ;;
+    reboot)   graceful_session_teardown "Rebooting System" ;;
+    logout)   graceful_session_teardown "Logging Out" ;;
+esac

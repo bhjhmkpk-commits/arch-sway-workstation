@@ -68,7 +68,7 @@ ${Y}🖥️ 5. SWAY DESKTOP SHORTCUTS${RESET}
   ${C}\$mod + Shift + r${RESET}         Reload Sway compositor configuration
   ${C}\$mod + Shift + e${RESET}         Task & resource monitor (${DIM}btop${RESET})
   ${C}\$mod + Backspace${RESET}         Lock screen (${DIM}swaylock${RESET})
-  ${C}shutdown${RESET} / ${C}reboot${RESET}        Instant power actions (${DIM}systemctl poweroff -i${RESET})
+  ${C}shutdown${RESET} / ${C}reboot${RESET}        Graceful instant power actions (${DIM}sys-power${RESET})
   ${C}Print${RESET} / ${C}Shift + Print${RESET}      Full / cropped screenshot (${DIM}satty${RESET})
 
 ${Y}🌐 6. WEB APPS & AI ASSISTANTS${RESET}

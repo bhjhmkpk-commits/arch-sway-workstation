@@ -1,6 +1,7 @@
 [Unit]
 Description=Arch Sway Digital Wellbeing & Eye Care Daemon
-After=sway-session.target graphical-session.target
+PartOf=sway-session.target
+After=sway-session.target
 
 [Service]
 Type=simple
@@ -10,4 +11,4 @@ RestartSec=2
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 
 [Install]
-WantedBy=default.target
+WantedBy=sway-session.target

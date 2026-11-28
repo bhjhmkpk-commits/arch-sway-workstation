@@ -50,11 +50,11 @@ CHOSEN="$(printf "🔒 Lock Workstation (l)\n🌙 Sleep / Suspend (u)\n🚪 Logo
     wofi --dmenu --prompt "Session Control" --lines 6 --width 380 --style "${HOME}/.config/wofi/style.css" 2>/dev/null || true)"
 
 case "${CHOSEN}" in
-    *"Lock"*)        exec swaylock ;;
-    *"Sleep"*)       exec systemctl suspend ;;
-    *"Logout"*)      exec swaymsg exit ;;
-    *"Hibernate"*)   exec systemctl hibernate ;;
-    *"Reboot"*)      exec systemctl reboot -i ;;
-    *"Power Off"*)   exec systemctl poweroff -i ;;
+    *"Lock"*)        exec "${HOME}/.local/bin/sys-power" lock ;;
+    *"Sleep"*)       exec "${HOME}/.local/bin/sys-power" suspend ;;
+    *"Logout"*)      exec "${HOME}/.local/bin/sys-power" logout ;;
+    *"Hibernate"*)   exec "${HOME}/.local/bin/sys-power" hibernate ;;
+    *"Reboot"*)      exec "${HOME}/.local/bin/sys-power" reboot ;;
+    *"Power Off"*)   exec "${HOME}/.local/bin/sys-power" poweroff ;;
     *)               exit 0 ;;
 esac

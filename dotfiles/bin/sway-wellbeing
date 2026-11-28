@@ -9,6 +9,7 @@ import sys
 import time
 import json
 import glob
+import signal
 import select
 import socket
 import struct
@@ -364,11 +365,19 @@ def run_daemon():
 
     last_tick = time.monotonic()
     last_save = time.monotonic()
+    running = True
+
+    def handle_exit_signal(signum, frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_exit_signal)
+    signal.signal(signal.SIGINT, handle_exit_signal)
 
     print(f"Wellbeing daemon active on {SOCK_FILE}")
 
     try:
-        while True:
+        while running:
             # Handle client commands over socket
             readable, _, _ = select.select([server_sock], [], [], 0.25)
             for s in readable:
