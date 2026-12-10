@@ -374,7 +374,7 @@ def run_daemon():
     signal.signal(signal.SIGTERM, handle_exit_signal)
     signal.signal(signal.SIGINT, handle_exit_signal)
 
-    print(f"Wellbeing daemon active on {SOCK_FILE}")
+    print(f"Wellbeing daemon active on {SOCK_FILE}", flush=True)
 
     try:
         while running:

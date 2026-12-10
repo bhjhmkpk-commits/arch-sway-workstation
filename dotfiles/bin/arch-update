@@ -55,6 +55,7 @@ error() {
 }
 
 trigger_reboot() {
+    purge_temp_sudoers
     if command -v sys-power >/dev/null 2>&1; then
         exec sys-power reboot
     else
@@ -148,20 +149,20 @@ fi
 
 # Session Cleanup: Guarantees temporary sudo permissions are purged on exit
 TEMP_SUDOERS="/etc/sudoers.d/99_arch_update_${REAL_USER}_$$"
-cleanup_session() {
-    local exit_code=$?
-    # Remove temporary sudoers rule
-    if [ -f "$TEMP_SUDOERS" ]; then
-        if [ "$EUID" -eq 0 ]; then
-            rm -f "$TEMP_SUDOERS" 2>/dev/null || true
-        else
-            sudo rm -f "$TEMP_SUDOERS" 2>/dev/null || true
-        fi
+purge_temp_sudoers() {
+    # Remove our rule plus any stale rules left behind by earlier interrupted runs
+    if [ "$EUID" -eq 0 ]; then
+        rm -f "$TEMP_SUDOERS" 2>/dev/null || true
+    elif [ -f "$TEMP_SUDOERS" ]; then
+        sudo rm -f "$TEMP_SUDOERS" 2>/dev/null || true
     fi
-    # Terminate background sudo keep-alive
     if [ -n "${SUDO_KEEPALIVE_PID:-}" ]; then
         kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
     fi
+}
+cleanup_session() {
+    local exit_code=$?
+    purge_temp_sudoers
     exit "$exit_code"
 }
 trap cleanup_session EXIT INT TERM HUP
@@ -172,10 +173,17 @@ TMP_RULE_FILE="/tmp/.arch_update_sudoers_$$"
 echo "$REAL_USER ALL=(ALL) NOPASSWD: ALL" > "$TMP_RULE_FILE"
 chmod 0440 "$TMP_RULE_FILE"
 if [ "$EUID" -eq 0 ]; then
+    # Sweep any stale temp sudoers rules whose owning PID is no longer alive
+    for stale in /etc/sudoers.d/99_arch_update_*; do
+        [ -f "$stale" ] || continue
+        stale_pid="${stale##*_}"
+        kill -0 "$stale_pid" 2>/dev/null || rm -f "$stale" 2>/dev/null || true
+    done
     mv "$TMP_RULE_FILE" "$TEMP_SUDOERS"
     chown root:root "$TEMP_SUDOERS"
     chmod 0440 "$TEMP_SUDOERS"
 else
+    sudo sh -c 'for s in /etc/sudoers.d/99_arch_update_*; do [ -f "$s" ] || continue; p="${s##*_}"; kill -0 "$p" 2>/dev/null || rm -f "$s"; done' 2>/dev/null || true
     sudo install -m 0440 -o root -g root "$TMP_RULE_FILE" "$TEMP_SUDOERS"
     rm -f "$TMP_RULE_FILE"
 fi

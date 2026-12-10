@@ -188,12 +188,15 @@ resolve_session_env() {
         fi
         if [ -n "$TARGET_USER" ]; then
             TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo "")"
+            TARGET_GID="$(id -g "$TARGET_USER" 2>/dev/null || echo "")"
         else
             TARGET_UID=""
+            TARGET_GID=""
         fi
     else
         TARGET_USER="$USER"
         TARGET_UID="$(id -u)"
+        TARGET_GID="$(id -g)"
     fi
 
     if [ -n "${TARGET_UID:-}" ] && [ -d "/run/user/${TARGET_UID}" ]; then
@@ -223,12 +226,13 @@ resolve_session_env() {
     fi
 }
 
-# Run a command inside the target user's Wayland/DBus context
+# Run a command inside the target user's Wayland/DBus context (zero PAM overhead)
 run_in_session() {
     [ -n "${TARGET_USER:-}" ] && [ -n "${TARGET_RUNTIME:-}" ] || return 1
 
     if [ "$EUID" -eq 0 ]; then
-        runuser -u "$TARGET_USER" -- env \
+        setpriv --reuid="$TARGET_UID" --regid="${TARGET_GID:-$TARGET_UID}" --init-groups \
+            env \
             XDG_RUNTIME_DIR="$TARGET_RUNTIME" \
             DBUS_SESSION_BUS_ADDRESS="$TARGET_DBUS" \
             SWAYSOCK="${TARGET_SWAYSOCK:-}" \
@@ -277,8 +281,7 @@ show_status() {
 # ── Graceful Teardown Pipeline ────────────────────────────────────────────────
 
 dismiss_overlays() {
-    run_in_session pkill -TERM -x wlogout 2>/dev/null || true
-    run_in_session pkill -TERM -x wofi 2>/dev/null || true
+    run_in_session sh -c 'pkill -TERM -x wlogout 2>/dev/null || true; pkill -TERM -x wofi 2>/dev/null || true'
 }
 
 lock_screen_clean() {
@@ -310,82 +313,106 @@ graceful_session_teardown() {
         return 0
     fi
 
-    # 1. Dismiss power overlay immediately so it never freezes on screen
+    local start_ms
+    start_ms="$(date +%s%3N 2>/dev/null || echo 0)"
+
+    # 1. Start background Btrfs page cache writeback early so it overlaps teardown
+    sync &
+
+    # 2. Dismiss power overlay immediately so it never freezes on screen
     dismiss_overlays
 
-    # 2. Send clean visual feedback via Mako if Sway session is live
+    # 3. Send clean visual feedback via Mako if Sway session is live
     if [ -n "${TARGET_WAYLAND:-}" ] && command -v notify-send >/dev/null 2>&1; then
-        run_in_session notify-send -a "System Power" -t 2000 -u normal "⚡ $label" "Saving apps and syncing filesystem..." >/dev/null 2>&1 || true
+        run_in_session notify-send -a "System Power" -t 2000 -u normal "⚡ $label" "Saving apps and shutting down..." >/dev/null 2>&1 || true
     fi
 
     if [ -n "${TARGET_SWAYSOCK:-}" ] && [ -S "${TARGET_SWAYSOCK}" ]; then
-        # 3. Stop status bar supervisor & screen temperature daemon first so they never respawn mid-shutdown
-        run_in_session pkill -TERM -f "waybar-run" 2>/dev/null || true
-        run_in_session pkill -TERM -x "waybar" 2>/dev/null || true
-        run_in_session pkill -TERM -x "wlsunset" 2>/dev/null || true
+        # 4. Stop bar supervisor & nightlight in one call so they never respawn mid-shutdown
+        run_in_session sh -c 'pkill -TERM -f "waybar-run" 2>/dev/null || true; pkill -TERM -x "waybar" 2>/dev/null || true; pkill -TERM -x "wlsunset" 2>/dev/null || true'
 
-        # 4. Ask all GUI windows to close cleanly (WM_DELETE_WINDOW / xdg_toplevel.close)
-        local win_json win_ids
+        # 5. Ask all GUI windows to close cleanly in ONE Sway IPC batch call
+        local win_json win_ids win_pids batch_cmd=""
         win_json="$(get_open_windows_json)"
         win_ids="$(echo "$win_json" | jq -r '.[].id' 2>/dev/null || true)"
+        win_pids="$(echo "$win_json" | jq -r '.[].pid' 2>/dev/null | sort -u || true)"
 
         if [ -n "$win_ids" ]; then
             log_msg "Closing $(echo "$win_ids" | wc -l) GUI window(s) gracefully..."
             local id
             for id in $win_ids; do
-                sway_ipc "[con_id=$id] kill" >/dev/null 2>&1 || true
+                batch_cmd+="[con_id=$id] kill; "
             done
+            sway_ipc "$batch_cmd" >/dev/null 2>&1 || true
 
-            # Dynamic fast poll: exit loop the instant all apps finish saving (up to 2.5s max)
-            local i remaining
-            for i in $(seq 1 50); do
+            # Poll until BOTH Sway windows AND their backing app PIDs (Brave/Chromium/Electron)
+            # finish flushing state cleanly to disk (50ms ticks, 2.0s hard cap).
+            local i remaining live_pid pid_alive
+            for i in $(seq 1 40); do
                 remaining="$(get_open_windows_json | jq 'length' 2>/dev/null || echo 0)"
-                if [ "$remaining" -eq 0 ]; then
+                pid_alive=false
+                for live_pid in $win_pids; do
+                    if kill -0 "$live_pid" 2>/dev/null; then
+                        pid_alive=true
+                        break
+                    fi
+                done
+                if [ "$remaining" -eq 0 ] && [ "$pid_alive" = false ]; then
                     break
                 fi
                 sleep 0.05
             done
 
-            # If a stubborn app still hangs after 2.5s, send SIGTERM to its PID directly
-            local stuck_pids
-            stuck_pids="$(get_open_windows_json | jq -r '.[].pid' 2>/dev/null || true)"
-            if [ -n "$stuck_pids" ]; then
-                log_msg "Terminating lingering window PIDs: $(echo "$stuck_pids" | tr '\n' ' ')"
-                for pid in $stuck_pids; do
-                    kill -TERM "$pid" 2>/dev/null || true
-                done
-                sleep 0.25
+            # If a stubborn app still hangs past 2.0s, send SIGTERM to its PID directly
+            local lingering=""
+            for live_pid in $win_pids; do
+                if kill -0 "$live_pid" 2>/dev/null; then
+                    lingering+="$live_pid "
+                    kill -TERM "$live_pid" 2>/dev/null || true
+                fi
+            done
+            if [ -n "$lingering" ]; then
+                log_msg "Sent SIGTERM to lingering PID(s): $lingering"
+                sleep 0.2
             fi
         fi
 
-        # 5. Stop wellbeing daemon & Wayland user services cleanly so state.json is flushed
-        run_in_session pkill -TERM -f "sway-wellbeing daemon" 2>/dev/null || true
-        run_in_session /usr/bin/systemctl --user stop sway-session.target swayidle.service cliphist.service phone-clip.service sway-wellbeing.service >/dev/null 2>&1 || true
+        # 6. Flush wellbeing state & stop Sway session services non-blockingly
+        #    (Avoid synchronous graphical-session.target teardown that triggers at-spi SIGKILL wait)
+        run_in_session sh -c 'pkill -TERM -f "sway-wellbeing daemon" 2>/dev/null || true'
+        for _ in 1 2 3 4 5; do
+            pgrep -f "sway-wellbeing daemon" >/dev/null 2>&1 || break
+            sleep 0.04
+        done
+        run_in_session /usr/bin/systemctl --user stop --no-block sway-wellbeing.service swayidle.service cliphist.service phone-clip.service >/dev/null 2>&1 || true
     fi
 
-    # 6. Flush filesystem dirty pages (Btrfs) prior to kernel handoff
-    sync
+    local elapsed_ms=0
+    if [ "$start_ms" -gt 0 ]; then
+        elapsed_ms=$(( $(date +%s%3N 2>/dev/null || echo "$start_ms") - start_ms ))
+    fi
 
     # 7. Execute final power transition
     case "$ACTION" in
         logout)
-            log_msg "Exiting Sway session..."
+            log_msg "Teardown done (${elapsed_ms}ms) -> exiting Sway session"
+            run_in_session /usr/bin/systemctl --user stop sway-session.target >/dev/null 2>&1 || true
             sway_ipc exit >/dev/null 2>&1 || true
             ;;
         poweroff)
-            log_msg "Executing /usr/bin/systemctl poweroff -i"
-            if [ "$EUID" -eq 0 ]; then
-                exec /usr/bin/systemctl poweroff -i
-            else
+            log_msg "Teardown done (${elapsed_ms}ms) -> /usr/bin/systemctl poweroff -i"
+            if [ -n "${TARGET_SWAYSOCK:-}" ]; then
                 exec /usr/bin/systemctl --no-block poweroff -i || exec /usr/bin/systemctl poweroff -i
+            else
+                exec /usr/bin/systemctl poweroff -i
             fi
             ;;
         reboot)
-            log_msg "Executing /usr/bin/systemctl reboot -i ${EXTRA_ARGS[*]:-}"
-            if [ "$EUID" -eq 0 ]; then
-                exec /usr/bin/systemctl reboot -i "${EXTRA_ARGS[@]}"
-            else
+            log_msg "Teardown done (${elapsed_ms}ms) -> /usr/bin/systemctl reboot -i ${EXTRA_ARGS[*]:-}"
+            if [ -n "${TARGET_SWAYSOCK:-}" ]; then
                 exec /usr/bin/systemctl --no-block reboot -i "${EXTRA_ARGS[@]}" || exec /usr/bin/systemctl reboot -i "${EXTRA_ARGS[@]}"
+            else
+                exec /usr/bin/systemctl reboot -i "${EXTRA_ARGS[@]}"
             fi
             ;;
     esac
@@ -422,17 +449,24 @@ if [ "$ACTION" = "suspend" ] || [ "$ACTION" = "hibernate" ]; then
 fi
 
 # Destructive actions (poweroff, reboot, logout):
-# Detach via setsid when attached to a terminal so closing `foot` never kills us mid-flight
+# Detach via setsid when attached to a terminal/Sway so closing `foot` never kills us mid-flight
 if [ "$DRY_RUN" = false ] && [ "$DETACHED" = false ] && [ -n "${TARGET_SWAYSOCK:-}" ]; then
+    WAS_TTY=false
     if [ -t 1 ]; then
+        WAS_TTY=true
         printf '\033[1;32m⚡ Initiating safe %s...\033[0m\n' "$ACTION"
     fi
     trap '' HUP
     SELF_PATH="$(readlink -f "$0")"
     LOG_TARGET="${TARGET_RUNTIME:-/tmp}/sys-power-${EUID}.log"
     setsid "$SELF_PATH" "$ACTION" --worker "${EXTRA_ARGS[@]}" </dev/null >"$LOG_TARGET" 2>&1 &
-    # Allow brief grace for parent terminal exit / wlogout closure without failing
-    sleep 0.1
+    # If invoked interactively in a terminal, hold briefly so the shell prompt doesn't flash back
+    # before Sway closes `foot` (dies cleanly on SIGHUP when foot closes).
+    if [ "$WAS_TTY" = true ]; then
+        sleep 3 || true
+    else
+        sleep 0.05
+    fi
     exit 0
 fi
 
