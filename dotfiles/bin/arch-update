@@ -180,7 +180,7 @@ list_snapshots() {
     ensure_snapshots_mounted
     echo -e "\n${BOLD}${CYAN}=== Btrfs Snapshots (/.snapshots) ===${NC}"
     local count=0 snap
-    for snap in $(ls -1td /.snapshots/@_* 2>/dev/null); do
+    for snap in $(ls -1d /.snapshots/@_* 2>/dev/null | sort -r); do
         printf "  ${GREEN}•${NC} ${BOLD}%-22s${NC} (%s)\n" "$(basename "$snap")" "$(stat -c '%y' "$snap" | cut -d'.' -f1)"
         count=$((count + 1))
     done
@@ -192,7 +192,7 @@ list_snapshots() {
 
 do_rollback() {
     ensure_snapshots_mounted
-    mapfile -t snapshots < <(ls -1td /.snapshots/@_* 2>/dev/null || true)
+    mapfile -t snapshots < <(ls -1d /.snapshots/@_* 2>/dev/null | sort -r || true)
     if [ "${#snapshots[@]}" -eq 0 ]; then
         error "No snapshots found in /.snapshots! Cannot rollback."
         exit 1
@@ -308,7 +308,7 @@ if [ "$TOTAL_COUNT" -gt 0 ]; then
     btrfs subvolume snapshot -r / "/.snapshots/${SNAP_TAG}" >/dev/null
     success "Created snapshot: ${SNAP_TAG}"
 
-    for old in $(ls -1td /.snapshots/@_* 2>/dev/null | tail -n +6 || true); do
+    for old in $(ls -1d /.snapshots/@_* 2>/dev/null | sort -r | tail -n +6 || true); do
         btrfs subvolume delete "$old" >/dev/null 2>&1 || true
     done
 
