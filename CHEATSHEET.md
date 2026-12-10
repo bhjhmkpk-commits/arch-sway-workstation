@@ -124,14 +124,10 @@ Run in terminal:
 arch-update
 ```
 * **What it does automatically:**
-  1. **Pre-flight Health Checks:** Verifies internet connectivity, checks ESP (`/boot`) space (>100MB), and checks Root space (>4GB).
-  2. **Arch Official News Check:** Fetches `archlinux.org/feeds/news/` and warns you if manual intervention is required.
-  3. **Atomic Btrfs Snapshot:** Creates a read-only root snapshot in `/.snapshots/@_<timestamp>`.
-  4. **UKI Kernel Backup:** Backs up `/boot/EFI/Linux/arch-linux.efi` to `arch-linux.efi.bak`.
-  5. **Keyring Refresh & Full Update:** Refreshes `archlinux-keyring` and runs `yay -Syu` (official repos + AUR).
-  6. **Boot Image Verification:** Verifies both default and fallback UKIs (`arch-linux.efi` and `arch-linux-fallback.efi`).
-  7. **System Maintenance:** Scans `/etc` for `.pacnew` files and cleans old package cache (`paccache -rk2`).
-  8. **Reboot Detector:** Checks if the kernel was replaced and advises a reboot.
+  1. **Single Auth & Pre-Flight:** Prompts for password once upfront, verifies connectivity, clears stale `db.lck` if orphaned, and checks `/boot` (>80MB) & `/` (>3GB) space.
+  2. **Single-Sync Keyring & Check:** Refreshes `archlinux-keyring` and checks official + AUR updates cleanly (exits immediately if 0 updates).
+  3. **Atomic Btrfs Snapshot & UKI Backup:** Creates a read-only root snapshot in `/.snapshots/@_<timestamp>` (retaining 5) and backs up `arch-linux.efi`.
+  4. **Unattended Upgrade & Cleanup:** Upgrades official repos (`pacman -Su`) and AUR (`yay -Sua`), verifies UKIs, prunes package caches (`paccache -rk2`), and notifies if kernel reboot is recommended.
 
 ### 2. Instant 1-Click System Rollback
 If an update ever causes an issue, restore your exact previous working state in seconds:
@@ -142,10 +138,13 @@ arch-rollback
 * Select a snapshot from the interactive menu.
 * **100% Personal Data Safety:** Because `/home` is on an independent Btrfs subvolume (`@home`), rolling back the system never touches your personal files, browser tabs, or downloads!
 
-### 3. List Snapshots or Dry-Run
+### 3. Useful Flags
 ```bash
+arch-update --check        # Check pending official & AUR updates (no root needed)
+arch-update --dry-run      # Preview pending updates without modifying anything
+arch-update --interactive  # Prompt before confirming package upgrades
+arch-update --reboot       # Auto-reboot via sys-power if the kernel was upgraded
 arch-update --snapshots    # List all pre-update snapshots
-arch-update --dry-run      # Preview pending updates and news without changing anything
-arch-update --force        # Force update checks even if 0 updates are pending
+arch-update --force        # Force maintenance/cleanup even if 0 updates are pending
 ```
 
