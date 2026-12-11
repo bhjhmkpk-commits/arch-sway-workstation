@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 🚀 Arch Sway Workstation - System Optimization & Essentials Script
-# Configures SSD trim, pacman maintenance, DDC/CI brightness & removes daemon redundancy
+# 🚀 Arch Sway Workstation - Distro-Grade System Optimizer & Hardware Tuner
+# ==============================================================================
+# Idempotent workstation tuning aligned with sys-power & arch-update:
+#  1. Essential utilities & multi-core makepkg / parallel pacman tuning
+#  2. Workstation command symlinks (sys-power, shutdown, reboot, arch-update)
+#  3. ZRAM + smooth dirty-writeback I/O + BBR network + safe SysRq tuning
+#  4. Adaptive SSD/NVMe I/O schedulers & DDC/CI hardware brightness (i2c-dev)
+#  5. Hardware-adaptive CPU & battery policy (Desktop performance vs Laptop)
+#  6. Fast shutdown timeouts (5s/6s), 2s logind inhibitors & dead-PID sweeps
+#  7. Silent instant boot (systemd-boot/UKI) & adaptive Early KMS (Intel/AMD)
 # ==============================================================================
 
-set -e
+set -euo pipefail
 
 if [ "$EUID" -ne 0 ]; then
     echo "Please run with sudo: sudo sys-optimize"
@@ -12,23 +20,63 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 CURRENT_USER="${SUDO_USER:-$USER}"
+if [ "$CURRENT_USER" = "root" ]; then
+    CURRENT_USER="$(getent group wheel | awk -F: '{print $4}' | cut -d',' -f1)"
+    CURRENT_USER="${CURRENT_USER:-bohar}"
+fi
+CURRENT_UID="$(id -u "$CURRENT_USER" 2>/dev/null || echo 1000)"
+CURRENT_GID="$(id -g "$CURRENT_USER" 2>/dev/null || echo 1000)"
+USER_HOME="$(getent passwd "$CURRENT_USER" 2>/dev/null | cut -d: -f6)"
+USER_HOME="${USER_HOME:-/home/$CURRENT_USER}"
 
-echo "==> 1. Installing essential utility packages..."
-pacman -S --needed --noconfirm ddcutil pacman-contrib ffmpegthumbnailer xdg-user-dirs github-cli
+echo "==> 1. Verifying essential workstation packages..."
+pacman -S --needed --noconfirm \
+    ddcutil pacman-contrib ffmpegthumbnailer xdg-user-dirs github-cli \
+    jq btrfs-progs util-linux
 
-echo "==> 2. Setting up DDC/CI hardware monitor brightness (i2c-dev)..."
-echo "i2c-dev" > /etc/modules-load.d/i2c-dev.conf
-modprobe i2c-dev || true
-usermod -aG i2c "$CURRENT_USER" || true
+echo "==> 2. Wiring workstation command links & cleaning stale sudoers rules..."
+mkdir -p /usr/local/bin
+for bin in sys-power arch-update sys-optimize brave-origin yt-dlp-menu default-browser; do
+    if [ -x "${USER_HOME}/.local/bin/${bin}" ]; then
+        ln -sf "${USER_HOME}/.local/bin/${bin}" "/usr/local/bin/${bin}"
+    fi
+done
+if [ -x /usr/local/bin/sys-power ]; then
+    ln -sf /usr/local/bin/sys-power /usr/local/bin/shutdown
+    ln -sf /usr/local/bin/sys-power /usr/local/bin/poweroff
+    ln -sf /usr/local/bin/sys-power /usr/local/bin/reboot
+fi
+if [ -x /usr/local/bin/arch-update ]; then
+    ln -sf /usr/local/bin/arch-update /usr/local/bin/arch-rollback
+fi
 
-echo "==> 3. Enabling weekly SSD Trim & automatic Pacman cache cleaner timers..."
-systemctl enable --now fstrim.timer
-systemctl enable --now paccache.timer
+# Purge any stale temporary sudoers rules from interrupted arch-update runs
+for stale in /etc/sudoers.d/99_arch_update_*; do
+    [ -f "$stale" ] || continue
+    stale_pid="${stale##*_}"
+    kill -0 "$stale_pid" 2>/dev/null || rm -f "$stale" 2>/dev/null || true
+done
 
-echo "==> 4. Removing duplicate network daemon (systemd-networkd)..."
+echo "==> 3. Tuning pacman & multi-core AUR builds (makepkg)..."
+if [ -f /etc/pacman.conf ]; then
+    sed -i 's/^#Color/Color/' /etc/pacman.conf
+    if grep -q '^#ParallelDownloads' /etc/pacman.conf; then
+        sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 5/' /etc/pacman.conf
+    fi
+fi
+mkdir -p /etc/makepkg.conf.d
+cat << 'EOF' > /etc/makepkg.conf.d/workstation.conf
+# Arch Sway Workstation - Multi-core AUR compilation & fast zstd packaging
+MAKEFLAGS="-j$(nproc)"
+COMPRESSZST=(zstd -c -T0 --fast -)
+EOF
+
+echo "==> 4. Enabling SSD Trim, Pacman cache cleanup & capping journal (50M)..."
+systemctl enable --now fstrim.timer paccache.timer >/dev/null 2>&1 || true
 systemctl disable --now systemd-networkd.socket systemd-networkd.service 2>/dev/null || true
+paccache -rk2 >/dev/null 2>&1 || true
+paccache -ruk0 >/dev/null 2>&1 || true
 
-echo "==> 5. Capping systemd journal size to 50M to prevent disk creep..."
 mkdir -p /etc/systemd/journald.conf.d
 cat << 'EOF' > /etc/systemd/journald.conf.d/00-journal-size.conf
 [Journal]
@@ -37,33 +85,84 @@ RuntimeMaxUse=20M
 EOF
 systemctl restart systemd-journald
 
-echo "==> 6. Cleaning pacman package cache (retaining last 2 versions)..."
-paccache -rk2 || true
+echo "==> 5. Loading kernel modules (DDC/CI i2c-dev & TCP BBR)..."
+mkdir -p /etc/modules-load.d
+rm -f /etc/modules-load.d/i2c-dev.conf
+cat << 'EOF' > /etc/modules-load.d/workstation.conf
+i2c-dev
+tcp_bbr
+EOF
+modprobe i2c-dev 2>/dev/null || true
+modprobe tcp_bbr 2>/dev/null || true
+usermod -aG i2c "$CURRENT_USER" 2>/dev/null || true
 
-echo "==> 7. Configuring high-efficiency ZRAM kernel tuning (swappiness=180)..."
-cat << 'EOF' > /etc/sysctl.d/99-zram.conf
-# Arch Sway Workstation - ZRAM Kernel Tuning
+echo "==> 6. Applying kernel tuning (ZRAM, fast shutdown I/O, BBR network, SysRq)..."
+mkdir -p /etc/sysctl.d
+rm -f /etc/sysctl.d/99-zram.conf
+cat << 'EOF' > /etc/sysctl.d/99-workstation.conf
+# ZRAM Efficiency
 vm.swappiness = 180
 vm.watermark_boost_factor = 0
 vm.watermark_scale_factor = 125
 vm.page-cluster = 0
-EOF
-sysctl -p /etc/sysctl.d/99-zram.conf || true
 
-echo "==> 8. Setting CPU power profile to Maximum Performance (governor + EPP)..."
-cat << 'EOF' > /etc/tmpfiles.d/cpu-performance.conf
-w /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - performance
-w /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference - - - - performance
-w /sys/devices/system/cpu/cpu*/power/energy_perf_bias - - - - performance
-EOF
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null || true; done
-for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo performance > "$e" 2>/dev/null || true; done
-for b in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do echo performance > "$b" 2>/dev/null || true; done
+# Prevent huge dirty buffer buildup (smooth I/O & instant umount/sync on shutdown)
+vm.dirty_bytes = 268435456
+vm.dirty_background_bytes = 67108864
 
-echo "==> 9. Optimizing shutdown timeouts (5s user / 6s sys), logind inhibitors (2s), watchdog & ACPI..."
+# Low-latency networking (BBR + FQ)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# IDE / watcher headroom & emergency Alt+SysRq REISUB recovery
+fs.inotify.max_user_watches = 524288
+kernel.sysrq = 244
+EOF
+sysctl --system >/dev/null 2>&1 || true
+
+echo "==> 7. Configuring adaptive block I/O schedulers (NVMe/SSD/HDD)..."
+mkdir -p /etc/udev/rules.d
+cat << 'EOF' > /etc/udev/rules.d/60-ioschedulers.conf
+# NVMe: none (direct hardware queues)
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
+# SATA/AHCI SSD: mq-deadline
+ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+# Rotational HDD: bfq
+ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+EOF
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=block 2>/dev/null || true
+
+echo "==> 8. Applying hardware-adaptive CPU & power policy..."
+IS_LAPTOP=false
+if [ -d /sys/class/power_supply/BAT0 ] || [ -d /sys/class/power_supply/BAT1 ]; then
+    IS_LAPTOP=true
+fi
+
+if [ "$IS_LAPTOP" = true ]; then
+    EPP_MODE="balance_performance"
+    GOV_MODE="powersave"
+    systemctl unmask upower.service 2>/dev/null || true
+    systemctl enable --now upower.service 2>/dev/null || true
+else
+    EPP_MODE="performance"
+    GOV_MODE="performance"
+    systemctl mask upower.service 2>/dev/null || true
+fi
+
+cat << EOF > /etc/tmpfiles.d/cpu-performance.conf
+w /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor - - - - ${GOV_MODE}
+w /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference - - - - ${EPP_MODE}
+w /sys/devices/system/cpu/cpu*/power/energy_perf_bias - - - - ${EPP_MODE}
+EOF
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$GOV_MODE" > "$g" 2>/dev/null || true; done
+for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo "$EPP_MODE" > "$e" 2>/dev/null || true; done
+for b in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do echo "$EPP_MODE" > "$b" 2>/dev/null || true; done
+
+echo "==> 9. Hardening systemd shutdown/reboot timeouts (5s user / 6s sys, 2s inhibitors)..."
 mkdir -p /etc/systemd/system.conf.d /etc/systemd/user.conf.d /etc/systemd/logind.conf.d /etc/modprobe.d
 cat << 'EOF' > /etc/modprobe.d/blacklist-mei.conf
-# Arch Sway Workstation - Prevent Intel ME from stalling ACPI poweroff
+# Prevent Intel ME from stalling ACPI poweroff
 blacklist mei
 blacklist mei_me
 EOF
@@ -85,52 +184,45 @@ InhibitDelayMaxSec=2s
 HandlePowerKey=poweroff
 HandlePowerKeyLongPress=poweroff
 EOF
-systemctl daemon-reexec 2>/dev/null || true
 
-# Battery management (mask upower on desktop PC to save RAM; enable on laptop)
-if [ ! -d /sys/class/power_supply/BAT0 ] && [ ! -d /sys/class/power_supply/BAT1 ]; then
-    systemctl mask upower.service 2>/dev/null || true
-else
-    systemctl unmask upower.service 2>/dev/null || true
-    systemctl enable --now upower.service 2>/dev/null || true
+systemctl daemon-reexec 2>/dev/null || true
+if [ -d "/run/user/${CURRENT_UID}" ] && [ -S "/run/user/${CURRENT_UID}/bus" ]; then
+    setpriv --reuid="$CURRENT_UID" --regid="$CURRENT_GID" --init-groups \
+        env XDG_RUNTIME_DIR="/run/user/${CURRENT_UID}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${CURRENT_UID}/bus" \
+        systemctl --user daemon-reexec 2>/dev/null || true
 fi
 
-echo "==> 10. Boot time optimizations (instant silent boot, disable network wait-online)..."
+echo "==> 10. Applying silent instant boot & adaptive Early KMS..."
 systemctl disable NetworkManager-wait-online.service 2>/dev/null || true
-# Optimize GRUB if present
+
 if grep -q "^GRUB_TIMEOUT=[2-9]" /etc/default/grub 2>/dev/null; then
     sed -i "s/^GRUB_TIMEOUT=[0-9]\+/GRUB_TIMEOUT=1/" /etc/default/grub
     grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
 fi
-# Configure systemd-boot for single-OS (instant 0s boot, press Space if menu needed)
+
 if [ -f /boot/loader/loader.conf ]; then
-    if grep -q "^timeout" /boot/loader/loader.conf; then
-        sed -i "s/^timeout.*/timeout 0/" /boot/loader/loader.conf
-    else
-        echo "timeout 0" >> /boot/loader/loader.conf
-    fi
-    if grep -q "^console-mode" /boot/loader/loader.conf; then
-        sed -i "s/^console-mode.*/console-mode auto/" /boot/loader/loader.conf
-    else
-        echo "console-mode auto" >> /boot/loader/loader.conf
-    fi
+    grep -q "^timeout" /boot/loader/loader.conf && sed -i "s/^timeout.*/timeout 0/" /boot/loader/loader.conf || echo "timeout 0" >> /boot/loader/loader.conf
+    grep -q "^console-mode" /boot/loader/loader.conf && sed -i "s/^console-mode.*/console-mode auto/" /boot/loader/loader.conf || echo "console-mode auto" >> /boot/loader/loader.conf
 fi
 
-# Configure silent boot parameters for UKI / kernel command line
-if [ -f /etc/kernel/cmdline ]; then
-    if ! grep -q "quiet" /etc/kernel/cmdline; then
-        sed -i 's/$/ quiet loglevel=3 systemd.show_status=auto rd.udev.log_level=3 vt.global_cursor_default=0/' /etc/kernel/cmdline
-    fi
-fi
-
-# Enforce Early KMS for Intel GPU & remove splash interruption
 NEED_MKINITCPIO=false
-if [ -f /etc/mkinitcpio.conf ] && lspci -k 2>/dev/null | grep -qi "intel"; then
-    if grep -q "^MODULES=()" /etc/mkinitcpio.conf; then
+if [ -f /etc/kernel/cmdline ] && ! grep -q "quiet" /etc/kernel/cmdline; then
+    sed -i 's/$/ quiet loglevel=3 systemd.show_status=auto rd.udev.log_level=3 vt.global_cursor_default=0/' /etc/kernel/cmdline
+    NEED_MKINITCPIO=true
+fi
+
+if [ -f /etc/mkinitcpio.conf ] && grep -q "^MODULES=()" /etc/mkinitcpio.conf; then
+    GPU_INFO="$(lspci -k 2>/dev/null | grep -iE 'vga|3d|display' -A2 || true)"
+    if echo "$GPU_INFO" | grep -qi "amd\|radeon"; then
+        sed -i 's/^MODULES=()/MODULES=(amdgpu)/' /etc/mkinitcpio.conf
+        NEED_MKINITCPIO=true
+    elif echo "$GPU_INFO" | grep -qi "intel"; then
         sed -i 's/^MODULES=()/MODULES=(i915)/' /etc/mkinitcpio.conf
         NEED_MKINITCPIO=true
     fi
 fi
+
 if [ -f /etc/mkinitcpio.d/linux.preset ]; then
     if grep -q 'default_options="--splash' /etc/mkinitcpio.d/linux.preset; then
         sed -i 's/^default_options="--splash.*"/default_options=""/' /etc/mkinitcpio.d/linux.preset
@@ -142,9 +234,10 @@ if [ -f /etc/mkinitcpio.d/linux.preset ]; then
         NEED_MKINITCPIO=true
     fi
 fi
+
 if [ "$NEED_MKINITCPIO" = true ]; then
-    echo "==> Rebuilding UKI with silent parameters, Early KMS, and Fallback rescue image..."
+    echo "==> Rebuilding UKI images..."
     mkinitcpio -P 2>/dev/null || true
 fi
 
-echo -e "\n\033[0;32m✓ System optimization complete! Resource usage minimized and essentials in place.\033[0m"
+echo -e "\n\033[0;32m✓ System optimization complete (${EPP_MODE} mode)! Workstation tuned & synced.\033[0m"
